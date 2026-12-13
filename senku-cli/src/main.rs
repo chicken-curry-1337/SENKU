@@ -1,0 +1,159 @@
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use senku::{Config, Engine};
+use serde_json::Value;
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(name = "senku-cli", version, about = "senku sync engine CLI (milestone M0)")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run a sync node and listen for incoming sessions
+    Serve {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:0")]
+        addr: String,
+        #[arg(long, default_value = "senku")]
+        name: String,
+    },
+    /// Write a document locally (value is JSON; plain strings are accepted)
+    Put {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        collection: String,
+        #[arg(long)]
+        doc: String,
+        #[arg(long)]
+        value: String,
+    },
+    /// Read a document as JSON (prints null if absent)
+    Get {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        collection: String,
+        #[arg(long)]
+        doc: String,
+    },
+    /// Delete a document (tombstone, syncs like any other op)
+    Delete {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        collection: String,
+        #[arg(long)]
+        doc: String,
+    },
+    /// One-shot bidirectional sync with a peer (ip:port)
+    Sync {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        peer: String,
+    },
+    /// Engine status as JSON
+    Status {
+        #[arg(long)]
+        db: PathBuf,
+    },
+    /// List recorded conflicts (LWW losers are never dropped silently)
+    Conflicts {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        collection: Option<String>,
+    },
+    /// SQLite integrity check
+    Check {
+        #[arg(long)]
+        db: PathBuf,
+    },
+}
+
+fn open_local(db: &PathBuf) -> Result<Engine> {
+    Ok(Engine::open(db, Config::default()).context("open engine")?)
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    match Cli::parse().command {
+        Command::Serve { db, addr, name } => {
+            let addr = addr
+                .parse::<std::net::SocketAddr>()
+                .context("invalid --addr, expected ip:port")?;
+            let engine = Engine::open(
+                &db,
+                Config { device_name: name, listen: Some(addr) },
+            )
+            .context("open engine")?;
+            let bound = engine.local_addr().context("listener missing")?;
+            println!("listening on {bound}");
+            println!("device {}", engine.device_id_hex());
+            tokio::signal::ctrl_c().await.context("wait for ctrl-c")?;
+            Ok(())
+        }
+        Command::Put { db, collection, doc, value } => {
+            let engine = open_local(&db)?;
+            let parsed = serde_json::from_str::<Value>(&value)
+                .unwrap_or_else(|_| Value::String(value.clone()));
+            engine.put(&collection, &doc, parsed).context("put")?;
+            Ok(())
+        }
+        Command::Get { db, collection, doc } => {
+            let engine = open_local(&db)?;
+            match engine.get(&collection, &doc).context("get")? {
+                Some(v) => println!("{}", serde_json::to_string_pretty(&v)?),
+                None => println!("null"),
+            }
+            Ok(())
+        }
+        Command::Delete { db, collection, doc } => {
+            let engine = open_local(&db)?;
+            engine.delete(&collection, &doc).context("delete")?;
+            Ok(())
+        }
+        Command::Sync { db, peer } => {
+            let engine = open_local(&db)?;
+            let stats = engine
+                .sync_once(&peer)
+                .await
+                .with_context(|| format!("sync with {peer} failed"))?;
+            println!("{}", serde_json::to_string_pretty(&stats)?);
+            Ok(())
+        }
+        Command::Status { db } => {
+            let engine = open_local(&db)?;
+            println!("{}", serde_json::to_string_pretty(&engine.status()?)?);
+            Ok(())
+        }
+        Command::Conflicts { db, collection } => {
+            let engine = open_local(&db)?;
+            for c in engine.list_conflicts(collection.as_deref())? {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "id": c.id,
+                        "collection": c.collection,
+                        "doc_id": c.doc_id,
+                        "reason": c.reason,
+                        "ts": c.ts,
+                        "state": String::from_utf8_lossy(&c.state),
+                    })
+                );
+            }
+            Ok(())
+        }
+        Command::Check { db } => {
+            let engine = open_local(&db)?;
+            println!("{}", engine.integrity_check()?);
+            Ok(())
+        }
+    }
+}

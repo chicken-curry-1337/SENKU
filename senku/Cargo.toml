@@ -1,0 +1,18 @@
+[package]
+name = "senku"
+version = "0.1.0"
+edition = "2021"
+description = "Embeddable P2P sync engine (M0: SQLite oplog + LWW merge + TCP sync)"
+
+[dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+tokio = { version = "1", features = ["rt", "net", "io-util", "sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+sha2 = "0.10"
+hex = "0.4"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
