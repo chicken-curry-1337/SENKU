@@ -183,6 +183,55 @@ impl Engine {
         self.inner.local_op(collection, doc_id, OpKind::LwwPut, payload)
     }
 
+    /// Replace the text of a CRDT document (spec 6.3, M3). Only the delta
+    /// between the current and the new content travels as a `crdt_update`.
+    /// A no-op when the text is already equal.
+    pub fn put_text(&self, collection: &str, doc_id: &str, text: &str) -> Result<()> {
+        let update = self.inner.db.with(|c| {
+            let doc = load_crdt_doc(c, collection, doc_id)?;
+            Ok(doc.set_text(text)?)
+        })?;
+        if update.is_empty() {
+            return Ok(());
+        }
+        self.inner.local_op(collection, doc_id, OpKind::CrdtUpdate, update)
+    }
+
+    /// Current text of a CRDT document; None when absent or deleted.
+    pub fn get_text(&self, collection: &str, doc_id: &str) -> Result<Option<String>> {
+        self.inner.db.with(|c| {
+            let row = current_doc_state(c, collection, doc_id)?;
+            match row {
+                Some((state, false)) if crate::crdt::is_crdt_state(&state) => {
+                    Ok(Some(crate::crdt::CrdtDoc::from_state(&state)?.text()))
+                }
+                _ => Ok(None),
+            }
+        })
+    }
+
+    /// Set a string field of a CRDT document (title/frontmatter-style, spec
+    /// 10.2); travels as part of the same CRDT update stream.
+    pub fn put_field(&self, collection: &str, doc_id: &str, key: &str, value: &str) -> Result<()> {
+        let update = self.inner.db.with(|c| {
+            let doc = load_crdt_doc(c, collection, doc_id)?;
+            Ok(doc.set_field(key, value)?)
+        })?;
+        self.inner.local_op(collection, doc_id, OpKind::CrdtUpdate, update)
+    }
+
+    pub fn get_field(&self, collection: &str, doc_id: &str, key: &str) -> Result<Option<String>> {
+        self.inner.db.with(|c| {
+            let row = current_doc_state(c, collection, doc_id)?;
+            match row {
+                Some((state, false)) if crate::crdt::is_crdt_state(&state) => {
+                    Ok(crate::crdt::CrdtDoc::from_state(&state)?.field(key))
+                }
+                _ => Ok(None),
+            }
+        })
+    }
+
     pub fn delete(&self, collection: &str, doc_id: &str) -> Result<()> {
         self.inner.local_op(collection, doc_id, OpKind::DocDelete, b"{}".to_vec())
     }
@@ -538,6 +587,9 @@ fn verify_op(conn: &Connection, own_device_id: &[u8], op: &Op) -> std::result::R
         // our own op echoed back; verified when it was created
         return Ok(());
     }
+    if op.kind == OpKind::CrdtUpdate && !crate::crdt::CrdtDoc::update_decodes(&op.payload) {
+        return Err("crdt payload does not decode".into());
+    }
     let Some(pubkey) = oplog::pubkey_of_device(conn, &op.device_id) else {
         return Err("author not in peer registry".into());
     };
@@ -550,7 +602,7 @@ fn verify_op(conn: &Connection, own_device_id: &[u8], op: &Op) -> std::result::R
 
 fn apply_op_effects(conn: &Connection, op: &Op, origin: Origin) -> Result<Option<Change>> {
     match op.kind {
-        OpKind::LwwPut | OpKind::DocDelete => {
+        OpKind::LwwPut | OpKind::DocDelete | OpKind::CrdtUpdate => {
             merge_apply(conn, op)?;
             Ok(Some(Change {
                 collection: op.collection.clone(),
@@ -578,6 +630,9 @@ fn apply_op_effects(conn: &Connection, op: &Op, origin: Origin) -> Result<Option
 }
 
 fn merge_apply(conn: &Connection, op: &Op) -> Result<()> {
+    if op.kind == OpKind::CrdtUpdate {
+        return merge_apply_crdt(conn, op);
+    }
     let current: Option<(Vec<u8>, i64)> = conn
         .query_row(
             "SELECT state, deleted FROM docs WHERE collection = ?1 AND doc_id = ?2",
@@ -585,6 +640,20 @@ fn merge_apply(conn: &Connection, op: &Op) -> Result<()> {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
+    match &current {
+        Some((bytes, _)) if crate::crdt::is_crdt_state(bytes) => {
+            // LWW op against a CRDT document: a delete tombstones it, a put
+            // switches the doc back to LWW parking the CRDT state
+            if op.kind == OpKind::DocDelete {
+                mark_doc_deleted(conn, op)?;
+            } else {
+                insert_conflict(conn, op, "crdt_state_replaced_by_lww", bytes.clone())?;
+                write_state(conn, op, None)?;
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
     let current_env = match &current {
         Some((bytes, _)) => Some(serde_json::from_slice::<Envelope>(bytes)?),
         None => None,
@@ -597,6 +666,54 @@ fn merge_apply(conn: &Connection, op: &Op) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// CRDT merge (spec 11, M3): updates from any number of devices apply
+/// losslessly; there is no loser and no conflict copy.
+fn merge_apply_crdt(conn: &Connection, op: &Op) -> Result<()> {
+    let doc = load_crdt_doc(conn, &op.collection, &op.doc_id)?;
+    doc.apply_update(&op.payload)?;
+    let state = doc.save_state();
+    conn.execute(
+        "INSERT INTO docs(collection, doc_id, state, deleted, updated_at)
+         VALUES(?1, ?2, ?3, 0, ?4)
+         ON CONFLICT(collection, doc_id) DO UPDATE SET
+           state = excluded.state, deleted = 0, updated_at = excluded.updated_at",
+        params![&op.collection, &op.doc_id, &state, op.ts as i64],
+    )?;
+    Ok(())
+}
+
+fn mark_doc_deleted(conn: &Connection, op: &Op) -> Result<()> {
+    conn.execute(
+        "UPDATE docs SET deleted = 1, updated_at = ?3 WHERE collection = ?1 AND doc_id = ?2",
+        params![&op.collection, &op.doc_id, op.ts as i64],
+    )?;
+    Ok(())
+}
+
+fn current_doc_state(
+    conn: &Connection,
+    collection: &str,
+    doc_id: &str,
+) -> Result<Option<(Vec<u8>, bool)>> {
+    use rusqlite::OptionalExtension;
+    conn.query_row(
+        "SELECT state, deleted FROM docs WHERE collection = ?1 AND doc_id = ?2",
+        params![collection, doc_id],
+        |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)? != 0)),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn load_crdt_doc(conn: &Connection, collection: &str, doc_id: &str) -> Result<crate::crdt::CrdtDoc> {
+    match current_doc_state(conn, collection, doc_id)? {
+        Some((state, _)) if crate::crdt::is_crdt_state(&state) => {
+            crate::crdt::CrdtDoc::from_state(&state)
+        }
+        _ => Ok(crate::crdt::CrdtDoc::new()),
+    }
 }
 
 fn write_state(conn: &Connection, op: &Op, park: Option<Vec<u8>>) -> Result<()> {

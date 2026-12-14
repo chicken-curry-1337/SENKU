@@ -6,11 +6,14 @@ deltas directly over TCP and merge deterministically. No mandatory server.
 
 Full roadmap and protocol spec: [`docs/senku-spec.md`](docs/senku-spec.md).
 
-**Status: milestone M2** — zero-config discovery + live push:
+**Status: milestone M3** — CRDT text + folder mode:
 
 - append-only oplog in SQLite (WAL), `schema_version` migrations
 - LWW merge by `(lamport, device_id)`; losing values are parked in the
   `conflicts` table, never dropped silently
+- **CRDT text (M3):** documents can be `yrs` (Yjs-compatible) documents — a
+  `content` text plus a `fields` map; edits travel as binary `crdt_update`
+  deltas, merge character-by-character with no conflicts and no copies
 - sync protocol from the spec (§7): `HELLO / SUMMARY / REQUEST / OPS / OPS_END
   / DONE / LIVE` over one TCP connection, idempotent redelivery, author hash
   chains in summaries to detect diverged histories
@@ -28,14 +31,18 @@ Full roadmap and protocol spec: [`docs/senku-spec.md`](docs/senku-spec.md).
 - **live push (M2):** `connect()` keeps the session open — new local ops
   travel to the peer immediately and fire its `subscribe` callbacks, no
   polling; a dropped link converges on the next connect
+- **folder mode (M3):** `senku-cli folder --db X --dir NOTES` watches a
+  directory of `.md` files and syncs them between machines (relative path =
+  document id, body = CRDT text)
 - `connect(ip:port)` manual fallback for networks where multicast is filtered
-- API: `open / put / get / delete / subscribe / status / pair_qr / add_peer /
-  revoke_peer / connect / sync_once`
+- API: `open / put / get / put_text / get_text / put_field / get_field /
+  delete / subscribe / status / pair_qr / add_peer / revoke_peer / connect /
+  sync_once`
 - crash safety: `kill -9` mid-sync is recovered by SQLite WAL; a new session
   resumes from the last applied op
 
-Not yet (later milestones, see spec §11): CRDT text via `yrs` (M3),
-depot/relay/compaction + HTTP bridge (M4).
+Not yet (later milestones, see spec §11): depot/relay/compaction + HTTP
+bridge (M4), wrappers (M5), Obsidian plugin (M5.2), BLE (M6).
 
 ## Build and test
 
@@ -48,6 +55,7 @@ cargo test --workspace
 
 ```
 senku-cli serve    --db a.db [--addr 0.0.0.0:0] [--name laptop] [--no-mdns]
+senku-cli folder   --db a.db --dir ~/Notes [--addr 0.0.0.0:0] [--no-mdns]
 senku-cli pair     --db a.db [--payload]     # pairing payload + QR art
 senku-cli add-peer --db b.db --qr '<payload from pair>'
 senku-cli put      --db a.db --collection notes --doc plan.md --value '{"v":1}'
@@ -78,6 +86,28 @@ sleep 3                                                      # mDNS finds them
 $CLI put --db /tmp/b.db --collection notes --doc plan.md --value '{"v":"b"}'
 $CLI get --db /tmp/a.db --collection notes --doc plan.md   # {"v":"b"} seconds later
 ```
+
+## Trying the folder mode (two machines, or two dirs on one)
+
+```
+cargo build
+CLI=./target/debug/senku-cli
+mkdir -p /tmp/notes-a /tmp/notes-b
+echo -e "# shopping\n- milk" > /tmp/notes-a/list.md
+$CLI pair --db /tmp/a.db --payload > /tmp/qr-a
+$CLI pair --db /tmp/b.db --payload > /tmp/qr-b
+$CLI add-peer --db /tmp/a.db --qr "$(cat /tmp/qr-b)"
+$CLI add-peer --db /tmp/b.db --qr "$(cat /tmp/qr-a)"
+$CLI folder --db /tmp/a.db --dir /tmp/notes-a &
+$CLI folder --db /tmp/b.db --dir /tmp/notes-b &
+sleep 3                            # list.md appears in notes-b
+echo -e "# shopping\n- oat milk" > /tmp/notes-a/list.md
+echo -e "# shopping\n- milk\n- rye bread" > /tmp/notes-b/list.md
+sleep 3                            # both dirs now hold the merged file
+```
+
+Edits made offline on both sides merge character-by-character — both changes
+survive, there are no conflict copies for text.
 
 On a real Wi-Fi LAN this is the whole setup — no addresses, no config. Devices
 must be paired first; unpaired peers get DENY.

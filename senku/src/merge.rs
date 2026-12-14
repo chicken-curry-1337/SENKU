@@ -55,8 +55,10 @@ pub(crate) fn decide(op: &Op, current: Option<&Envelope>) -> Decision {
 
 pub(crate) fn op_value(op: &Op) -> serde_json::Result<serde_json::Value> {
     match op.kind {
-        // service kinds never reach the docs table
-        OpKind::DocDelete | OpKind::Meta | OpKind::PeerRevoke => Ok(serde_json::Value::Null),
+        // service kinds never reach the docs table; CRDT text has its own path
+        OpKind::DocDelete | OpKind::Meta | OpKind::PeerRevoke | OpKind::CrdtUpdate => {
+            Ok(serde_json::Value::Null)
+        }
         OpKind::LwwPut => {
             let payload: serde_json::Value = serde_json::from_slice(&op.payload)?;
             Ok(payload

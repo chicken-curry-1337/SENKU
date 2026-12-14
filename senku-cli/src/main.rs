@@ -102,6 +102,20 @@ enum Command {
         #[arg(long, default_value = "")]
         reason: String,
     },
+    /// Folder mode: watch a directory of .md files and sync it with paired
+    /// devices (collection "files", doc = relative path, body = CRDT text)
+    Folder {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long, default_value = "0.0.0.0:0")]
+        addr: String,
+        #[arg(long, default_value = "senku-folder")]
+        name: String,
+        #[arg(long)]
+        no_mdns: bool,
+    },
 }
 
 fn open_local(db: &PathBuf) -> Result<Engine> {
@@ -217,6 +231,28 @@ async fn main() -> Result<()> {
             engine.revoke_peer(&device, &reason).context("revoke peer")?;
             println!("revocation recorded; it spreads to other devices via sync");
             Ok(())
+        }
+        Command::Folder { db, dir, addr, name, no_mdns } => {
+            let addr = addr
+                .parse::<std::net::SocketAddr>()
+                .context("invalid --addr, expected ip:port")?;
+            let engine = std::sync::Arc::new(Engine::open(
+                &db,
+                Config { device_name: name, listen: Some(addr), discover: !no_mdns },
+            )
+            .context("open engine")?);
+            let bound = engine.local_addr().context("listener missing")?;
+            println!("watching {} (*.md)", dir.display());
+            println!("listening on {bound}");
+            println!("device {}", engine.device_id_hex());
+            let _folder = senku::FolderSync::start(engine, &dir).context("start folder sync")?;
+            if no_mdns {
+                println!("mdns disabled; peers can connect manually to this address");
+            } else {
+                println!("mdns announcing _senku._tcp.local.");
+            }
+            tokio::signal::ctrl_c().await.context("wait for ctrl-c")?;
+            std::process::exit(0);
         }
     }
 }

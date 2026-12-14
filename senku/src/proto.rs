@@ -26,6 +26,13 @@ pub(crate) struct WireOp {
 
 impl WireOp {
     pub(crate) fn from_op(op: &Op) -> Result<WireOp> {
+        // CRDT payloads are binary update bytes; JSON cannot carry them, so
+        // they travel hex-encoded and are signed/hashed as raw bytes
+        let payload = if op.kind == crate::oplog::OpKind::CrdtUpdate {
+            serde_json::Value::String(hex::encode(&op.payload))
+        } else {
+            serde_json::from_slice(&op.payload)?
+        };
         Ok(WireOp {
             op_id: op.op_id(),
             device_id: hex::encode(&op.device_id),
@@ -34,7 +41,7 @@ impl WireOp {
             collection: op.collection.clone(),
             doc_id: op.doc_id.clone(),
             kind: op.kind.as_str().to_string(),
-            payload: serde_json::from_slice(&op.payload)?,
+            payload,
             sig: hex::encode(&op.sig),
         })
     }
@@ -69,6 +76,16 @@ impl WireOp {
         } else {
             hex::decode(&self.sig).map_err(|_| Error::InvalidOp("bad sig hex".into()))?
         };
+        let kind = OpKind::parse(&self.kind)?;
+        let payload = if kind == OpKind::CrdtUpdate {
+            match self.payload.as_str() {
+                Some(hexstr) => hex::decode(hexstr)
+                    .map_err(|_| Error::InvalidOp("bad crdt update hex".into()))?,
+                None => return Err(Error::InvalidOp("crdt_update payload must be a string".into())),
+            }
+        } else {
+            serde_json::to_vec(&self.payload)?
+        };
         Ok(Op {
             device_id,
             seq,
@@ -76,8 +93,8 @@ impl WireOp {
             ts: self.ts,
             collection: self.collection.clone(),
             doc_id: self.doc_id.clone(),
-            kind: OpKind::parse(&self.kind)?,
-            payload: serde_json::to_vec(&self.payload)?,
+            kind,
+            payload,
             sig,
         })
     }

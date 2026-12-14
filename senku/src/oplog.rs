@@ -10,6 +10,9 @@ use crate::error::{Error, Result};
 pub enum OpKind {
     LwwPut,
     DocDelete,
+    /// Binary CRDT-document update, yrs/yjs v1 format (spec 6.2, M3). The
+    /// payload is raw update bytes, not JSON.
+    CrdtUpdate,
     /// Service ops (spec 6.2): peer_announce key distribution
     Meta,
     /// Device revocation (spec 8.7)
@@ -21,6 +24,7 @@ impl OpKind {
         match self {
             OpKind::LwwPut => "lww_put",
             OpKind::DocDelete => "doc_delete",
+            OpKind::CrdtUpdate => "crdt_update",
             OpKind::Meta => "meta",
             OpKind::PeerRevoke => "peer_revoke",
         }
@@ -30,6 +34,7 @@ impl OpKind {
         match s {
             "lww_put" => Ok(OpKind::LwwPut),
             "doc_delete" => Ok(OpKind::DocDelete),
+            "crdt_update" => Ok(OpKind::CrdtUpdate),
             "meta" => Ok(OpKind::Meta),
             "peer_revoke" => Ok(OpKind::PeerRevoke),
             other => Err(Error::InvalidOp(format!("unknown op kind: {other}"))),
