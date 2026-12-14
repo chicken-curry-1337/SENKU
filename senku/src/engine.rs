@@ -6,11 +6,11 @@ use std::time::SystemTime;
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 
 use crate::db::{self, Db};
 use crate::error::{Error, Result};
+use crate::identity::{self, Identity};
 use crate::merge::{self, Envelope};
 use crate::oplog::{self, Op, OpKind};
 pub use crate::oplog::PeerInfo;
@@ -50,6 +50,8 @@ pub struct SyncStats {
     pub sent: u64,
     pub received: u64,
     pub applied: u64,
+    /// ops dropped because of failed signature / unknown or revoked author
+    pub rejected: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -89,12 +91,13 @@ pub(crate) struct Inner {
     pub(crate) db: Db,
     pub(crate) device_id: Vec<u8>,
     pub(crate) device_name: String,
+    pub(crate) keys: Identity,
     subs: Mutex<Vec<Subscription>>,
     sync_mark: Mutex<SyncMark>,
 }
 
 pub struct Engine {
-    inner: Arc<Inner>,
+    pub(crate) inner: Arc<Inner>,
     listener_task: Option<tokio::task::JoinHandle<()>>,
     local_addr: Option<SocketAddr>,
 }
@@ -104,13 +107,14 @@ pub struct Engine {
 impl Engine {
     pub fn open(path: impl AsRef<Path>, config: Config) -> Result<Engine> {
         let db = Db::open(path.as_ref())?;
-        let (device_id, device_name) = bootstrap_device(&db, &config.device_name)?;
+        let (device_id, device_name, keys) = bootstrap_identity(&db, &config.device_name)?;
         bootstrap_counters(&db, &device_id)?;
 
         let inner = Arc::new(Inner {
             db,
             device_id,
             device_name,
+            keys,
             subs: Mutex::new(Vec::new()),
             sync_mark: Mutex::new(SyncMark::default()),
         });
@@ -172,11 +176,11 @@ impl Engine {
     pub fn subscribe(&self, collection: &str, cb: ChangeCallback) -> u64 {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        self.inner.subs.lock().unwrap_or_else(|p| p.into_inner()).push(Subscription {
-            id,
-            collection: collection.to_string(),
-            cb,
-        });
+        self.inner
+            .subs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(Subscription { id, collection: collection.to_string(), cb });
         id
     }
 
@@ -196,11 +200,49 @@ impl Engine {
         })
     }
 
-    /// One-shot bidirectional sync session against a peer (spec 7.1).
+    /// One-shot bidirectional sync session against a paired peer (spec 7.1).
     pub async fn sync_once(&self, addr: impl tokio::net::ToSocketAddrs) -> Result<SyncStats> {
         let stream = tokio::net::TcpStream::connect(addr).await?;
         stream.set_nodelay(true)?;
         sync::run_session(self.inner.clone(), stream, sync::Role::Client).await
+    }
+
+    /// QR payload for pairing this device into another one: {v, name, pubkey,
+    /// token} (spec 8.2).
+    pub fn pair_qr(&self) -> Result<String> {
+        identity::build_pairing_payload(&self.inner.device_name, &self.inner.keys.pubkey())
+    }
+
+    /// Enroll the device described by a QR payload: its pubkey joins the
+    /// allow-list (paired tier). Until this happens the peer gets DENY.
+    pub fn add_peer(&self, qr_payload: &str) -> Result<()> {
+        let p = identity::parse_pairing(qr_payload)?;
+        let pubkey = hex::decode(&p.pubkey)
+            .map_err(|_| Error::InvalidOp("bad pubkey hex".into()))?;
+        let device_id = identity::device_id_of(&pubkey);
+        self.inner
+            .db
+            .with_tx(|c| oplog::add_paired_peer(c, &device_id, &pubkey, &p.name))?;
+        Ok(())
+    }
+
+    /// Revoke a lost device (spec 8.7): mark locally and emit a signed
+    /// `peer_revoke` op that travels to every device via regular sync.
+    /// Historical ops of the revoked device stay in the journal.
+    pub fn revoke_peer(&self, device_id_hex: &str, reason: &str) -> Result<()> {
+        let dev = hex::decode(device_id_hex)
+            .map_err(|_| Error::InvalidOp("bad device_id hex".into()))?;
+        if dev.len() != 32 {
+            return Err(Error::InvalidOp("device_id must be 32 bytes".into()));
+        }
+        if dev == self.inner.device_id {
+            return Err(Error::InvalidOp("cannot revoke this device".into()));
+        }
+        let payload = serde_json::to_vec(&oplog::RevokePayload {
+            device_id: device_id_hex.to_string(),
+            reason: reason.to_string(),
+        })?;
+        self.inner.local_op("peers", device_id_hex, OpKind::PeerRevoke, payload)
     }
 
     pub fn list_conflicts(&self, collection: Option<&str>) -> Result<Vec<ConflictInfo>> {
@@ -245,10 +287,11 @@ impl Drop for Engine {
 impl Inner {
     fn local_op(&self, collection: &str, doc_id: &str, kind: OpKind, payload: Vec<u8>) -> Result<()> {
         let device_id = self.device_id.clone();
-        self.db.with_tx(move |c| {
+        let keys = &self.keys;
+        let change = self.db.with_tx(|c| {
             let seq = next_local_seq(c, &device_id)?;
             let lamport = next_lamport(c)?;
-            let op = Op {
+            let mut op = Op {
                 device_id: device_id.clone(),
                 seq,
                 lamport,
@@ -259,54 +302,58 @@ impl Inner {
                 payload,
                 sig: Vec::new(),
             };
+            op.sig = keys.sign(&op.canonical_bytes());
             if !oplog::append_op(c, &op)? {
                 return Err(Error::Protocol(format!("op_id collision: {}", op.op_id())));
             }
             db::meta_set_u64(c, "local_seq", seq)?;
             db::meta_set_u64(c, "lamport", lamport)?;
-            merge_apply(c, &op)?;
-            Ok(())
+            apply_op_effects(c, &op, Origin::Local)
         })?;
-        self.notify(&[Change {
-            collection: collection.to_string(),
-            doc_id: doc_id.to_string(),
-            origin: Origin::Local,
-        }]);
+        if let Some(change) = change {
+            self.notify(std::slice::from_ref(&change));
+        }
         Ok(())
     }
 
-    /// Apply a batch of remote ops: validate, append to the journal (skip
-    /// duplicates by op_id), merge into docs, update peer progress. Atomic
-    /// per batch. Returns how many ops were new.
-    pub(crate) fn apply_remote(&self, ops: &[WireOp]) -> Result<usize> {
-        let (applied, changes) = self.db.with_tx(|c| {
+    /// Apply a batch of remote ops: validate, verify signature, append to the
+    /// journal (skip duplicates by op_id), apply effects. Atomic per batch.
+    /// Returns (applied, rejected).
+    pub(crate) fn apply_remote(&self, ops: &[WireOp]) -> Result<(usize, usize)> {
+        let (applied, rejected, changes) = self.db.with_tx(|c| {
             let mut applied = 0usize;
+            let mut rejected = 0usize;
             let mut changes = Vec::new();
             for wire in ops {
                 let op = match wire.to_op() {
                     Ok(op) => op,
                     Err(e) => {
-                        eprintln!("[senku] dropping invalid op: {e}");
+                        eprintln!("[senku] dropping malformed op: {e}");
+                        rejected += 1;
                         continue;
                     }
                 };
+                if let Err(reason) = verify_op(c, &self.device_id, &op) {
+                    eprintln!("[senku] rejected op {}: {reason}", op.op_id());
+                    rejected += 1;
+                    continue;
+                }
                 if !oplog::append_op(c, &op)? {
                     continue;
                 }
                 db::meta_max_u64(c, "lamport", op.lamport)?;
+                // effects first: a peer_announce must create the registry row
+                // (with pubkey) before note_peer_progress touches it
+                if let Some(change) = apply_op_effects(c, &op, Origin::Network)? {
+                    changes.push(change);
+                }
                 oplog::note_peer_progress(c, &op.device_id, op.seq, op.ts)?;
-                merge_apply(c, &op)?;
                 applied += 1;
-                changes.push(Change {
-                    collection: op.collection.clone(),
-                    doc_id: op.doc_id.clone(),
-                    origin: Origin::Network,
-                });
             }
-            Ok((applied, changes))
+            Ok((applied, rejected, changes))
         })?;
         self.notify(&changes);
-        Ok(applied)
+        Ok((applied, rejected))
     }
 
     pub(crate) fn mark_synced(&self) {
@@ -331,6 +378,70 @@ impl Inner {
                     (sub.cb)(change);
                 }
             }
+        }
+    }
+}
+
+/// Signature check for an incoming op. `meta`/peer_announce ops are
+/// self-certifying (signed by the key they introduce, device_id must equal
+/// SHA-256(pubkey)); everything else is verified against the author's key in
+/// the peer registry, and revoked authors are rejected (spec 8.4, 8.7).
+fn verify_op(conn: &Connection, own_device_id: &[u8], op: &Op) -> std::result::Result<(), String> {
+    if op.kind == OpKind::Meta {
+        let p: oplog::MetaPayload = serde_json::from_slice(&op.payload)
+            .map_err(|e| format!("bad meta payload: {e}"))?;
+        if p.action != oplog::ACTION_PEER_ANNOUNCE {
+            return Err(format!("unknown meta action: {}", p.action));
+        }
+        let pubkey = hex::decode(&p.pubkey).map_err(|_| "bad announce pubkey".to_string())?;
+        if pubkey.len() != 32 {
+            return Err("announce pubkey must be 32 bytes".into());
+        }
+        if identity::device_id_of(&pubkey) != op.device_id[..] {
+            return Err("announce device_id does not match pubkey".into());
+        }
+        return identity::verify_sig(&pubkey, &op.canonical_bytes(), &op.sig)
+            .map_err(|e| format!("signature check failed: {e}"));
+    }
+    if op.device_id == own_device_id {
+        // our own op echoed back; verified when it was created
+        return Ok(());
+    }
+    let Some(pubkey) = oplog::pubkey_of_device(conn, &op.device_id) else {
+        return Err("author not in peer registry".into());
+    };
+    if oplog::is_revoked(conn, &op.device_id) {
+        return Err("author is revoked".into());
+    }
+    identity::verify_sig(&pubkey, &op.canonical_bytes(), &op.sig)
+        .map_err(|e| format!("signature check failed: {e}"))
+}
+
+fn apply_op_effects(conn: &Connection, op: &Op, origin: Origin) -> Result<Option<Change>> {
+    match op.kind {
+        OpKind::LwwPut | OpKind::DocDelete => {
+            merge_apply(conn, op)?;
+            Ok(Some(Change {
+                collection: op.collection.clone(),
+                doc_id: op.doc_id.clone(),
+                origin,
+            }))
+        }
+        OpKind::PeerRevoke => {
+            let p: oplog::RevokePayload = serde_json::from_slice(&op.payload)?;
+            let dev = hex::decode(&p.device_id)
+                .map_err(|_| Error::InvalidOp("bad revoke target hex".into()))?;
+            oplog::mark_revoked(conn, &dev, op.ts)?;
+            Ok(None)
+        }
+        OpKind::Meta => {
+            let p: oplog::MetaPayload = serde_json::from_slice(&op.payload)?;
+            if p.action == oplog::ACTION_PEER_ANNOUNCE {
+                let pubkey = hex::decode(&p.pubkey)
+                    .map_err(|_| Error::InvalidOp("bad announce pubkey hex".into()))?;
+                oplog::upsert_known_peer(conn, &op.device_id, &pubkey, &p.name)?;
+            }
+            Ok(None)
         }
     }
 }
@@ -410,39 +521,79 @@ pub(crate) fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn bootstrap_device(db: &Db, config_name: &str) -> Result<(Vec<u8>, String)> {
+/// Load or create the device identity. A fresh identity self-announces as its
+/// very first journal op (signed, self-certifying), so every peer that later
+/// receives this journal learns the key and can verify all following ops.
+fn bootstrap_identity(db: &Db, config_name: &str) -> Result<(Vec<u8>, String, Identity)> {
     db.with_tx(|c| {
-        if let Some(bytes) = db::meta_get(c, "device_id")? {
-            let name = match db::meta_get(c, "device_name")? {
+        let restored = matches!(db::meta_get(c, "device_privkey")?, Some(seed) if seed.len() == 32);
+        let identity = if restored {
+            let mut seed = [0u8; 32];
+            seed.copy_from_slice(&db::meta_get(c, "device_privkey")?.unwrap_or_default());
+            let noise = match db::meta_get(c, "noise_static")? {
+                Some(n) if n.len() == 32 => n,
+                _ => {
+                    let mut fresh = [0u8; 32];
+                    identity::fill_random(&mut fresh)?;
+                    db::meta_set(c, "noise_static", &fresh)?;
+                    fresh.to_vec()
+                }
+            };
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&noise);
+            Identity::restore(seed, arr)
+        } else {
+            let id = identity::Identity::generate()?;
+            db::meta_set(c, "device_privkey", &id.seed())?;
+            db::meta_set(c, "device_pubkey", &id.pubkey())?;
+            db::meta_set(c, "noise_static", &id.noise_static())?;
+            id
+        };
+        let device_id = identity.device_id().to_vec();
+        // M0 databases carry an entropy-based device_id; replace it with the
+        // key-derived one (spec 8.1)
+        if db::meta_get(c, "device_id")? != Some(device_id.clone()) {
+            db::meta_set(c, "device_id", &device_id)?;
+        }
+        let name = if restored {
+            match db::meta_get(c, "device_name")? {
                 Some(n) => String::from_utf8_lossy(&n).to_string(),
                 None => config_name.to_string(),
-            };
-            return Ok((bytes, name));
-        }
-        // M0 identity: hash of local entropy. M1 replaces this with
-        // SHA-256(ed25519 pubkey), which is the same shape (spec 8.1).
-        let id = random_device_id();
-        db::meta_set(c, "device_id", &id)?;
-        db::meta_set(c, "device_name", config_name.as_bytes())?;
-        Ok((id, config_name.to_string()))
-    })
-}
+            }
+        } else {
+            db::meta_set(c, "device_name", config_name.as_bytes())?;
+            config_name.to_string()
+        };
 
-fn random_device_id() -> Vec<u8> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let mut seed = Vec::with_capacity(96);
-    if let Ok(host) = std::env::var("HOSTNAME") {
-        seed.extend_from_slice(host.as_bytes());
-    }
-    seed.extend_from_slice(&std::process::id().to_le_bytes());
-    seed.extend_from_slice(&now_secs().to_le_bytes());
-    let nanos = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    seed.extend_from_slice(&nanos.to_le_bytes());
-    seed.extend_from_slice(&COUNTER.fetch_add(1, Ordering::Relaxed).to_le_bytes());
-    Sha256::digest(&seed).to_vec()
+        if oplog::max_seq(c, &device_id)? == 0 {
+            let seq = next_local_seq(c, &device_id)?;
+            let lamport = next_lamport(c)?;
+            let payload = serde_json::to_vec(&oplog::MetaPayload {
+                action: oplog::ACTION_PEER_ANNOUNCE.to_string(),
+                device_id: hex::encode(&device_id),
+                pubkey: hex::encode(identity.pubkey()),
+                name: name.clone(),
+            })?;
+            let mut op = Op {
+                device_id: device_id.clone(),
+                seq,
+                lamport,
+                ts: now_secs(),
+                collection: "peers".into(),
+                doc_id: hex::encode(&device_id),
+                kind: OpKind::Meta,
+                payload,
+                sig: Vec::new(),
+            };
+            op.sig = identity.sign(&op.canonical_bytes());
+            if !oplog::append_op(c, &op)? {
+                return Err(Error::Protocol("announce op collision".into()));
+            }
+            db::meta_set_u64(c, "local_seq", seq)?;
+            db::meta_set_u64(c, "lamport", lamport)?;
+        }
+        Ok((device_id, name, identity))
+    })
 }
 
 fn bootstrap_counters(db: &Db, device_id: &[u8]) -> Result<()> {
@@ -460,11 +611,52 @@ fn bootstrap_counters(db: &Db, device_id: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::identity::Identity;
     use serde_json::json;
 
     fn engine_in_dir(dir: &tempfile::TempDir) -> Engine {
         Engine::open(dir.path().join("t.db"), Config { device_name: "t".into(), listen: None })
             .unwrap()
+    }
+
+    /// A foreign author with its own identity; announce introduces its key.
+    fn announce_of(id: &Identity, seq: u64, lamport: u64) -> Op {
+        let payload = serde_json::to_vec(&oplog::MetaPayload {
+            action: oplog::ACTION_PEER_ANNOUNCE.to_string(),
+            device_id: hex::encode(id.device_id()),
+            pubkey: hex::encode(id.pubkey()),
+            name: "author".into(),
+        })
+        .unwrap();
+        let mut op = Op {
+            device_id: id.device_id().to_vec(),
+            seq,
+            lamport,
+            ts: 1,
+            collection: "peers".into(),
+            doc_id: hex::encode(id.device_id()),
+            kind: OpKind::Meta,
+            payload,
+            sig: Vec::new(),
+        };
+        op.sig = id.sign(&op.canonical_bytes());
+        op
+    }
+
+    fn signed_put_of(id: &Identity, seq: u64, lamport: u64, doc: &str, body: &str) -> Op {
+        let mut op = Op {
+            device_id: id.device_id().to_vec(),
+            seq,
+            lamport,
+            ts: 1,
+            collection: "notes".into(),
+            doc_id: doc.into(),
+            kind: OpKind::LwwPut,
+            payload: serde_json::to_vec(&serde_json::json!({ "value": body })).unwrap(),
+            sig: Vec::new(),
+        };
+        op.sig = id.sign(&op.canonical_bytes());
+        op
     }
 
     #[test]
@@ -478,7 +670,6 @@ mod tests {
         assert_eq!(e.get("notes", "a.md").unwrap(), Some(json!({"text": "v2"})));
         e.delete("notes", "a.md").unwrap();
         assert_eq!(e.get("notes", "a.md").unwrap(), None);
-        // put after delete revives the doc
         e.put("notes", "a.md", json!({"text": "back"})).unwrap();
         assert_eq!(e.get("notes", "a.md").unwrap(), Some(json!({"text": "back"})));
     }
@@ -486,15 +677,18 @@ mod tests {
     #[test]
     fn counters_survive_reopen() {
         let dir = tempfile::tempdir().unwrap();
-        {
+        let device_hex = {
             let e = engine_in_dir(&dir);
             e.put("notes", "a.md", json!(1)).unwrap();
             e.put("notes", "b.md", json!(2)).unwrap();
-            assert_eq!(e.op_count().unwrap(), 2);
-        }
+            // announce + 2 puts
+            assert_eq!(e.op_count().unwrap(), 3);
+            e.device_id_hex()
+        };
         let e2 = engine_in_dir(&dir);
+        assert_eq!(e2.device_id_hex(), device_hex, "identity must persist");
         e2.put("notes", "c.md", json!(3)).unwrap();
-        assert_eq!(e2.op_count().unwrap(), 3);
+        assert_eq!(e2.op_count().unwrap(), 4);
         assert_eq!(e2.get("notes", "a.md").unwrap(), Some(json!(1)));
     }
 
@@ -505,16 +699,146 @@ mod tests {
         let e = engine_in_dir(&dir);
         let hits = Arc::new(AtomicUsize::new(0));
         let origins: Arc<Mutex<Vec<Origin>>> = Arc::new(Mutex::new(Vec::new()));
-        let h2 = hits.clone();
-        let o2 = origins.clone();
+        let (h, o) = (hits.clone(), origins.clone());
         e.subscribe("notes", Arc::new(move |c| {
-            h2.fetch_add(1, Ordering::SeqCst);
-            o2.lock().unwrap().push(c.origin);
+            h.fetch_add(1, Ordering::SeqCst);
+            o.lock().unwrap().push(c.origin);
         }));
         e.put("notes", "a.md", json!(1)).unwrap();
-        e.put("other", "x", json!(1)).unwrap(); // different collection
+        e.put("other", "x", json!(1)).unwrap();
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert_eq!(*origins.lock().unwrap(), vec![Origin::Local]);
+    }
+
+    #[test]
+    fn fresh_engine_announces_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine_in_dir(&dir);
+        assert_eq!(e.op_count().unwrap(), 1, "announce must be the first op");
+        let st = e.status().unwrap();
+        assert!(st.peers.is_empty(), "self-announce must not create a peers row");
+    }
+
+    #[test]
+    fn signed_remote_op_applies_and_dup_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine_in_dir(&dir);
+        let author = Identity::generate().unwrap();
+        let ann = announce_of(&author, 1, 1);
+        let op = signed_put_of(&author, 2, 5, "n.md", "42");
+        let ann_w = WireOp::from_op(&ann).unwrap();
+        let op_w = WireOp::from_op(&op).unwrap();
+        let (applied, rejected) = e.inner.apply_remote(&[ann_w, op_w.clone()]).unwrap();
+        assert_eq!((applied, rejected), (2, 0));
+        assert_eq!(e.get("notes", "n.md").unwrap(), Some(json!("42")));
+        let (applied2, _) = e.inner.apply_remote(&[op_w]).unwrap();
+        assert_eq!(applied2, 0);
+        assert_eq!(e.op_count().unwrap(), 3);
+        // the announce recorded the author in the known tier
+        let peers = e.status().unwrap().peers;
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].device_id, hex::encode(author.device_id()));
+        assert!(!peers[0].paired);
+    }
+
+    #[test]
+    fn bad_signature_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine_in_dir(&dir);
+        let author = Identity::generate().unwrap();
+        let ann = announce_of(&author, 1, 1);
+        let mut op = signed_put_of(&author, 2, 2, "n.md", "evil");
+        op.sig[3] ^= 0xFF;
+        let (applied, rejected) = e
+            .inner
+            .apply_remote(&[WireOp::from_op(&ann).unwrap(), WireOp::from_op(&op).unwrap()])
+            .unwrap();
+        assert_eq!((applied, rejected), (1, 1));
+        assert_eq!(e.get("notes", "n.md").unwrap(), None);
+    }
+
+    #[test]
+    fn unknown_author_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine_in_dir(&dir);
+        let stranger = Identity::generate().unwrap();
+        let op = signed_put_of(&stranger, 1, 1, "n.md", "stranger");
+        let (applied, rejected) = e.inner.apply_remote(&[WireOp::from_op(&op).unwrap()]).unwrap();
+        assert_eq!((applied, rejected), (0, 1));
+    }
+
+    #[test]
+    fn revoked_author_rejected_but_history_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine_in_dir(&dir);
+        let author = Identity::generate().unwrap();
+        let ann = announce_of(&author, 1, 1);
+        let op1 = signed_put_of(&author, 2, 2, "n.md", "old");
+        let op2 = signed_put_of(&author, 3, 9, "n.md", "new");
+        let (applied, _) = e
+            .inner
+            .apply_remote(&[
+                WireOp::from_op(&ann).unwrap(),
+                WireOp::from_op(&op1).unwrap(),
+            ])
+            .unwrap();
+        assert_eq!(applied, 2);
+        assert_eq!(e.get("notes", "n.md").unwrap(), Some(json!("old")));
+
+        e.inner
+            .db
+            .with(|c| oplog::mark_revoked(c, &author.device_id(), 99))
+            .unwrap();
+        let (applied2, rejected2) =
+            e.inner.apply_remote(&[WireOp::from_op(&op2).unwrap()]).unwrap();
+        assert_eq!((applied2, rejected2), (0, 1));
+        // pre-revoke op is untouched (spec 8.7)
+        assert_eq!(e.get("notes", "n.md").unwrap(), Some(json!("old")));
+    }
+
+    #[test]
+    fn forged_announce_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine_in_dir(&dir);
+        let attacker = Identity::generate().unwrap();
+        let victim = Identity::generate().unwrap();
+        // announce claims the victim's identity but is signed by the attacker
+        let payload = serde_json::to_vec(&oplog::MetaPayload {
+            action: oplog::ACTION_PEER_ANNOUNCE.to_string(),
+            device_id: hex::encode(victim.device_id()),
+            pubkey: hex::encode(victim.pubkey()),
+            name: "victim".into(),
+        })
+        .unwrap();
+        let mut op = Op {
+            device_id: victim.device_id().to_vec(),
+            seq: 1,
+            lamport: 1,
+            ts: 1,
+            collection: "peers".into(),
+            doc_id: hex::encode(victim.device_id()),
+            kind: OpKind::Meta,
+            payload,
+            sig: Vec::new(),
+        };
+        op.sig = attacker.sign(&op.canonical_bytes());
+        let (applied, rejected) = e.inner.apply_remote(&[WireOp::from_op(&op).unwrap()]).unwrap();
+        assert_eq!((applied, rejected), (0, 1));
+        assert!(e.status().unwrap().peers.is_empty());
+    }
+
+    #[test]
+    fn revoke_peer_writes_op_and_marks_locally() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine_in_dir(&dir);
+        let target = Identity::generate().unwrap();
+        e.add_peer(&identity::build_pairing_payload("phone", &target.pubkey()).unwrap())
+            .unwrap();
+        let before = e.op_count().unwrap();
+        e.revoke_peer(&hex::encode(target.device_id()), "lost").unwrap();
+        assert_eq!(e.op_count().unwrap(), before + 1);
+        let peers = e.status().unwrap().peers;
+        assert!(peers[0].revoked);
     }
 
     #[test]
@@ -524,47 +848,55 @@ mod tests {
         e.put("notes", "a.md", json!("local-newer")).unwrap();
         let env_lamport = e.inner.db.with(|c| db::meta_u64(c, "lamport")).unwrap().unwrap();
 
-        // a stale remote op (lamport far below the local winner)
-        let stale = Op {
-            device_id: vec![9; 32],
-            seq: 1,
-            lamport: env_lamport.saturating_sub(1).max(1),
-            ts: 1,
-            collection: "notes".into(),
-            doc_id: "a.md".into(),
-            kind: OpKind::LwwPut,
-            payload: serde_json::to_vec(&json!({ "value": "remote-stale" })).unwrap(),
-            sig: Vec::new(),
-        };
-        let wire = WireOp::from_op(&stale).unwrap();
-        let applied = e.inner.apply_remote(&[wire]).unwrap();
-        assert_eq!(applied, 1);
+        let author = Identity::generate().unwrap();
+        let ann = announce_of(&author, 1, 1);
+        // stale remote op: lamport below the local winner
+        let stale = signed_put_of(&author, 2, env_lamport.saturating_sub(1).max(1), "a.md", "remote-stale");
+        let (applied, rejected) = e
+            .inner
+            .apply_remote(&[WireOp::from_op(&ann).unwrap(), WireOp::from_op(&stale).unwrap()])
+            .unwrap();
+        assert_eq!((applied, rejected), (2, 0));
         assert_eq!(e.get("notes", "a.md").unwrap(), Some(json!("local-newer")));
         let conflicts = e.list_conflicts(Some("notes")).unwrap();
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].reason.as_deref(), Some("lww_superseded"));
-        assert_eq!(conflicts[0].doc_id, "a.md");
     }
+}
 
+#[cfg(test)]
+mod canonical_tests {
+    use super::*;
+    use crate::identity::Identity;
+    use crate::proto::WireOp;
+
+    /// Struct-serialized payloads must byte-match the canonical (sorted-key)
+    /// JSON form after a wire roundtrip — signatures depend on it.
     #[test]
-    fn remote_dup_is_idempotent() {
-        let dir = tempfile::tempdir().unwrap();
-        let e = engine_in_dir(&dir);
-        let op = Op {
-            device_id: vec![3; 32],
+    fn announce_payload_is_canonical_after_roundtrip() {
+        let id = Identity::generate().unwrap();
+        let payload = serde_json::to_vec(&oplog::MetaPayload {
+            action: oplog::ACTION_PEER_ANNOUNCE.to_string(),
+            device_id: hex::encode(id.device_id()),
+            name: "author".into(),
+            pubkey: hex::encode(id.pubkey()),
+        })
+        .unwrap();
+        let mut op = Op {
+            device_id: id.device_id().to_vec(),
             seq: 1,
             lamport: 1,
-            ts: 5,
-            collection: "notes".into(),
-            doc_id: "n.md".into(),
-            kind: OpKind::LwwPut,
-            payload: serde_json::to_vec(&json!({ "value": 42 })).unwrap(),
+            ts: 1,
+            collection: "peers".into(),
+            doc_id: hex::encode(id.device_id()),
+            kind: OpKind::Meta,
+            payload,
             sig: Vec::new(),
         };
+        op.sig = id.sign(&op.canonical_bytes());
         let wire = WireOp::from_op(&op).unwrap();
-        assert_eq!(e.inner.apply_remote(&[wire.clone()]).unwrap(), 1);
-        assert_eq!(e.inner.apply_remote(&[wire]).unwrap(), 0);
-        assert_eq!(e.get("notes", "n.md").unwrap(), Some(json!(42)));
-        assert_eq!(e.op_count().unwrap(), 1);
+        let back = wire.to_op().unwrap();
+        assert_eq!(op.canonical_bytes(), back.canonical_bytes());
+        assert!(crate::identity::verify_sig(&id.pubkey(), &back.canonical_bytes(), &back.sig).is_ok());
     }
 }

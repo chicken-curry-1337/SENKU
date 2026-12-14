@@ -95,8 +95,12 @@ pub(crate) struct Need {
 pub(crate) enum Msg {
     Hello {
         device_id: String,
+        /// ed25519 pubkey, hex
+        pubkey: String,
         name: String,
         protocol: u32,
+        /// ed25519 signature over the Noise handshake hash, hex
+        sig: String,
     },
     Deny {
         reason: String,
@@ -114,23 +118,20 @@ pub(crate) enum Msg {
     Done,
 }
 
-pub(crate) async fn write_msg<W, M>(w: &mut W, m: &M) -> Result<()>
+pub(crate) async fn write_frame<W>(w: &mut W, bytes: &[u8]) -> Result<()>
 where
     W: AsyncWriteExt + Unpin,
-    M: Serialize,
 {
-    let bytes = serde_json::to_vec(m)?;
     let len = u32::try_from(bytes.len())
         .map_err(|_| Error::Protocol("message exceeds frame limit".into()))?;
     w.write_all(&len.to_be_bytes()).await?;
-    w.write_all(&bytes).await?;
+    w.write_all(bytes).await?;
     Ok(())
 }
 
-pub(crate) async fn read_msg<R, M>(r: &mut R) -> Result<M>
+pub(crate) async fn read_frame<R>(r: &mut R) -> Result<Vec<u8>>
 where
     R: AsyncReadExt + Unpin,
-    M: serde::de::DeserializeOwned,
 {
     let mut len_buf = [0u8; 4];
     r.read_exact(&mut len_buf).await?;
@@ -140,6 +141,25 @@ where
     }
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf).await?;
+    Ok(buf)
+}
+
+#[cfg(test)]
+pub(crate) async fn write_msg<W, M>(w: &mut W, m: &M) -> Result<()>
+where
+    W: AsyncWriteExt + Unpin,
+    M: Serialize,
+{
+    write_frame(w, &serde_json::to_vec(m)?).await
+}
+
+#[cfg(test)]
+pub(crate) async fn read_msg<R, M>(r: &mut R) -> Result<M>
+where
+    R: AsyncReadExt + Unpin,
+    M: serde::de::DeserializeOwned,
+{
+    let buf = read_frame(r).await?;
     Ok(serde_json::from_slice(&buf)?)
 }
 

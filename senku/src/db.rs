@@ -55,6 +55,11 @@ const MIGRATIONS: &[&str] = &[
       revoked_at INTEGER
     );
     ",
+    // v2: pairing tier — paired devices may open connections; keys learned
+    // from peer_announce ops (paired = 0) only make their ops verifiable
+    "
+    ALTER TABLE peers ADD COLUMN paired INTEGER NOT NULL DEFAULT 0;
+    ",
 ];
 
 pub(crate) struct Db {
@@ -178,7 +183,7 @@ mod tests {
             let db = Db::open(&path).unwrap();
             db.with(|c| {
                 let v = meta_get(c, "schema_version").unwrap().unwrap();
-                assert_eq!(String::from_utf8_lossy(&v).trim(), "1");
+                assert_eq!(String::from_utf8_lossy(&v).trim(), "2");
                 for table in ["ops", "docs", "conflicts", "peers"] {
                     let n: i64 = c
                         .query_row(
@@ -196,7 +201,7 @@ mod tests {
         let db2 = Db::open(&path).unwrap();
         db2.with(|c| {
             let v = meta_get(c, "schema_version").unwrap().unwrap();
-            assert_eq!(String::from_utf8_lossy(&v).trim(), "1");
+            assert_eq!(String::from_utf8_lossy(&v).trim(), "2");
             Ok(())
         })
         .unwrap();

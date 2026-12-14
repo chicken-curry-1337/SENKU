@@ -12,6 +12,10 @@ pub enum Error {
     Protocol(String),
     #[error("invalid op: {0}")]
     InvalidOp(String),
+    #[error("crypto error: {0}")]
+    Crypto(String),
+    #[error("noise error: {0}")]
+    Noise(#[from] snow::Error),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

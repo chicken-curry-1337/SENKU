@@ -1,5 +1,6 @@
 //! M0 acceptance: `kill -9` in the middle of a sync must not corrupt
 //! anything; a restart and a fresh sync session converge (spec 11, M0).
+use anyhow::Context;
 use serde_json::json;
 use senku::{Config, Engine};
 use std::io::{BufRead, BufReader};
@@ -17,18 +18,23 @@ async fn kill9_mid_sync_recovers_and_resyncs() -> anyhow::Result<()> {
 
     {
         let a = Engine::open(&db_a, Config::default())?;
+        let b = Engine::open(&db_b, Config::default())?;
+        a.add_peer(&b.pair_qr()?)?;
+        b.add_peer(&a.pair_qr()?)?;
         for i in 0..DOCS {
             a.put("notes", &format!("note-{i}.md"), json!({"i": i, "body": "lorem ipsum dolor sit amet"}))?;
         }
-        assert_eq!(a.op_count()?, DOCS);
+        // announce + DOCS puts
+        assert_eq!(a.op_count()?, DOCS + 1);
     }
 
+    let server_err = dir.path().join("serve.err");
     let mut server = Command::new(BIN)
         .args(["serve", "--db"])
         .arg(&db_a)
         .args(["--addr", "127.0.0.1:0"])
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::from(std::fs::File::create(&server_err)?))
         .spawn()?;
     // keep the pipe reader alive for the whole test: dropping it early makes
     // the child's next println! die on SIGPIPE and kills the server
@@ -51,9 +57,11 @@ async fn kill9_mid_sync_recovers_and_resyncs() -> anyhow::Result<()> {
 
     // reopen B (WAL recovery after SIGKILL happens inside SQLite) and finish
     let b = Engine::open(&db_b, Config::default())?;
-    let _stats = tokio::time::timeout(Duration::from_secs(120), b.sync_once(&addr))
-        .await
-        .map_err(|_| anyhow::anyhow!("resync timed out"))??;
+    let server_log = std::fs::read_to_string(&server_err).unwrap_or_default();
+    let _stats = match tokio::time::timeout(Duration::from_secs(120), b.sync_once(&addr)).await {
+        Ok(inner) => inner.context(format!("resync failed; server log:\n{server_log}"))?,
+        Err(_) => return Err(anyhow::anyhow!("resync timed out")),
+    };
 
     for i in 0..DOCS {
         let got = b.get("notes", &format!("note-{i}.md"))?;
@@ -63,12 +71,11 @@ async fn kill9_mid_sync_recovers_and_resyncs() -> anyhow::Result<()> {
             "doc {i} missing or wrong after recovery"
         );
     }
-    assert_eq!(b.op_count()?, DOCS, "full journal must arrive");
     assert_eq!(b.integrity_check()?, "ok");
 
     let a2 = Engine::open(&db_a, Config::default())?;
     assert_eq!(a2.integrity_check()?, "ok");
-    assert_eq!(a2.op_count()?, b.op_count()?);
+    assert_eq!(a2.op_count()?, b.op_count()?, "journals must converge");
 
     server.kill()?;
     let _ = server.wait()?;

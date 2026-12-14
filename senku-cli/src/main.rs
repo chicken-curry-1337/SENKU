@@ -75,6 +75,30 @@ enum Command {
         #[arg(long)]
         db: PathBuf,
     },
+    /// Print this device's pairing payload (and a scannable QR)
+    Pair {
+        #[arg(long)]
+        db: PathBuf,
+        /// print only the JSON payload, no QR art (for piping to add-peer)
+        #[arg(long)]
+        payload: bool,
+    },
+    /// Enroll a device from its pairing payload / QR string
+    AddPeer {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        qr: String,
+    },
+    /// Revoke a device: deny it everywhere the revoke op reaches
+    Revoke {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        device: String,
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
 }
 
 fn open_local(db: &PathBuf) -> Result<Engine> {
@@ -153,6 +177,37 @@ async fn main() -> Result<()> {
         Command::Check { db } => {
             let engine = open_local(&db)?;
             println!("{}", engine.integrity_check()?);
+            Ok(())
+        }
+        Command::Pair { db, payload } => {
+            let engine = open_local(&db)?;
+            let qr = engine.pair_qr().context("build pairing payload")?;
+            println!("{qr}");
+            if !payload {
+                let code = qrcode::QrCode::with_error_correction_level(
+                    qr.as_bytes(),
+                    qrcode::EcLevel::L,
+                )
+                .context("render QR")?;
+                let art = code
+                    .render::<char>()
+                    .dark_color('#')
+                    .light_color(' ')
+                    .build();
+                println!("{art}");
+            }
+            Ok(())
+        }
+        Command::AddPeer { db, qr } => {
+            let engine = open_local(&db)?;
+            engine.add_peer(&qr).context("add peer")?;
+            println!("peer added");
+            Ok(())
+        }
+        Command::Revoke { db, device, reason } => {
+            let engine = open_local(&db)?;
+            engine.revoke_peer(&device, &reason).context("revoke peer")?;
+            println!("revocation recorded; it spreads to other devices via sync");
             Ok(())
         }
     }

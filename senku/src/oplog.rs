@@ -10,6 +10,10 @@ use crate::error::{Error, Result};
 pub enum OpKind {
     LwwPut,
     DocDelete,
+    /// Service ops (spec 6.2): peer_announce key distribution
+    Meta,
+    /// Device revocation (spec 8.7)
+    PeerRevoke,
 }
 
 impl OpKind {
@@ -17,6 +21,8 @@ impl OpKind {
         match self {
             OpKind::LwwPut => "lww_put",
             OpKind::DocDelete => "doc_delete",
+            OpKind::Meta => "meta",
+            OpKind::PeerRevoke => "peer_revoke",
         }
     }
 
@@ -24,9 +30,34 @@ impl OpKind {
         match s {
             "lww_put" => Ok(OpKind::LwwPut),
             "doc_delete" => Ok(OpKind::DocDelete),
+            "meta" => Ok(OpKind::Meta),
+            "peer_revoke" => Ok(OpKind::PeerRevoke),
             other => Err(Error::InvalidOp(format!("unknown op kind: {other}"))),
         }
     }
+}
+
+pub(crate) const ACTION_PEER_ANNOUNCE: &str = "peer_announce";
+
+/// Payload of a `meta` op (kind = peer_announce): self-certifying key
+/// registry entry — the op is signed by the very key it announces, so
+/// device_id must equal SHA-256(pubkey).
+/// Fields stay in alphabetical order: struct serialization must match the
+/// canonical (sorted) JSON form used for signatures.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct MetaPayload {
+    pub action: String,
+    pub device_id: String,
+    pub name: String,
+    pub pubkey: String,
+}
+
+/// Payload of a `peer_revoke` op (spec 6.2, 8.7).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct RevokePayload {
+    pub device_id: String,
+    #[serde(default)]
+    pub reason: String,
 }
 
 /// One append-only journal entry; `seq` is embedded in `op_id` as
@@ -241,16 +272,96 @@ pub(crate) fn summary(conn: &Connection) -> Result<BTreeMap<String, SummaryEntry
 pub(crate) fn upsert_peer_hello(
     conn: &Connection,
     device_id: &[u8],
+    pubkey: &[u8],
     name: &str,
     ts: u64,
 ) -> Result<()> {
     conn.execute(
-        "INSERT INTO peers(device_id, pubkey, name, last_seq, last_seen)
-         VALUES(?1, x'', ?2, 0, ?3)
+        "INSERT INTO peers(device_id, pubkey, name, last_seq, last_seen, paired)
+         VALUES(?1, ?2, ?3, 0, ?4, 1)
          ON CONFLICT(device_id) DO UPDATE SET name = excluded.name, last_seen = excluded.last_seen",
-        params![device_id, name, ts as i64],
+        params![device_id, pubkey, name, ts as i64],
     )?;
     Ok(())
+}
+
+/// QR ceremony result: paired tier, connection allowed (spec 8.2).
+pub(crate) fn add_paired_peer(
+    conn: &Connection,
+    device_id: &[u8],
+    pubkey: &[u8],
+    name: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO peers(device_id, pubkey, name, paired)
+         VALUES(?1, ?2, ?3, 1)
+         ON CONFLICT(device_id) DO UPDATE SET
+           paired = 1, pubkey = excluded.pubkey, name = excluded.name",
+        params![device_id, pubkey, name],
+    )?;
+    Ok(())
+}
+
+/// Key learned from a peer_announce op: ops become verifiable, connections
+/// still require pairing. Never overwrites an existing row.
+pub(crate) fn upsert_known_peer(
+    conn: &Connection,
+    device_id: &[u8],
+    pubkey: &[u8],
+    name: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO peers(device_id, pubkey, name, paired)
+         VALUES(?1, ?2, ?3, 0)
+         ON CONFLICT(device_id) DO NOTHING",
+        params![device_id, pubkey, name],
+    )?;
+    Ok(())
+}
+
+/// Returns (device_id, paired, revoked) for the peers row with this pubkey.
+pub(crate) fn peer_by_pubkey(conn: &Connection, pubkey: &[u8]) -> Result<Option<(Vec<u8>, bool, bool)>> {
+    use rusqlite::OptionalExtension;
+    conn.query_row(
+        "SELECT device_id, paired, revoked FROM peers WHERE pubkey = ?1",
+        [pubkey],
+        |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, i64>(1)? != 0,
+                r.get::<_, i64>(2)? != 0,
+            ))
+        },
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+pub(crate) fn pubkey_of_device(conn: &Connection, device_id: &[u8]) -> Option<Vec<u8>> {
+    conn.query_row(
+        "SELECT pubkey FROM peers WHERE device_id = ?1 AND length(pubkey) = 32",
+        [device_id],
+        |r| r.get::<_, Vec<u8>>(0),
+    )
+    .ok()
+}
+
+pub(crate) fn mark_revoked(conn: &Connection, device_id: &[u8], ts: u64) -> Result<()> {
+    conn.execute(
+        "UPDATE peers SET revoked = 1, revoked_at = ?2 WHERE device_id = ?1",
+        params![device_id, ts as i64],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn is_revoked(conn: &Connection, device_id: &[u8]) -> bool {
+    conn.query_row(
+        "SELECT revoked FROM peers WHERE device_id = ?1",
+        [device_id],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|v| v != 0)
+    .unwrap_or(false)
 }
 
 pub(crate) fn note_peer_progress(
@@ -275,19 +386,22 @@ pub struct PeerInfo {
     pub name: Option<String>,
     pub last_seq: u64,
     pub last_seen: Option<u64>,
+    pub paired: bool,
     pub revoked: bool,
 }
 
 pub(crate) fn list_peers(conn: &Connection) -> Result<Vec<PeerInfo>> {
-    let mut stmt =
-        conn.prepare("SELECT device_id, name, last_seq, last_seen, revoked FROM peers")?;
+    let mut stmt = conn.prepare(
+        "SELECT device_id, name, last_seq, last_seen, paired, revoked FROM peers",
+    )?;
     let rows = stmt.query_map([], |r| {
         Ok(PeerInfo {
             device_id: hex::encode(r.get::<_, Vec<u8>>(0)?),
             name: r.get(1)?,
             last_seq: r.get::<_, i64>(2)? as u64,
             last_seen: r.get::<_, Option<i64>>(3)?.map(|v| v as u64),
-            revoked: r.get::<_, i64>(4)? != 0,
+            paired: r.get::<_, i64>(4)? != 0,
+            revoked: r.get::<_, i64>(5)? != 0,
         })
     })?;
     rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
@@ -396,8 +510,9 @@ mod tests {
     fn peer_progress_monotonic() {
         let db = crate::db::Db::open_in_memory().unwrap();
         let dev = vec![0xBB; 32];
+        let pubk = vec![0xCC; 32];
         db.with(|c| {
-            upsert_peer_hello(c, &dev, "phone", 100).unwrap();
+            add_paired_peer(c, &dev, &pubk, "phone").unwrap();
             note_peer_progress(c, &dev, 5, 101).unwrap();
             note_peer_progress(c, &dev, 3, 102).unwrap();
             let peers = list_peers(c).unwrap();
@@ -405,6 +520,31 @@ mod tests {
             assert_eq!(peers[0].name.as_deref(), Some("phone"));
             assert_eq!(peers[0].last_seq, 5);
             assert_eq!(peers[0].last_seen, Some(102));
+            assert!(peers[0].paired);
+            assert!(peer_by_pubkey(c, &pubk).unwrap().is_some());
+            assert!(is_revoked(c, &dev) == false);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn known_peer_never_overwrites_paired_or_revoked() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let dev = vec![0x11; 32];
+        let pubk = vec![0x22; 32];
+        db.with(|c| {
+            add_paired_peer(c, &dev, &pubk, "laptop").unwrap();
+            // late announce for the same device must not downgrade the row
+            upsert_known_peer(c, &dev, &pubk, "impostor-name").unwrap();
+            let peers = list_peers(c).unwrap();
+            assert_eq!(peers.len(), 1);
+            assert!(peers[0].paired);
+            assert_eq!(peers[0].name.as_deref(), Some("laptop"));
+            mark_revoked(c, &dev, 7).unwrap();
+            upsert_known_peer(c, &dev, &pubk, "zombie").unwrap();
+            assert!(is_revoked(c, &dev));
+            assert_eq!(list_peers(c).unwrap().len(), 1);
             Ok(())
         })
         .unwrap();
