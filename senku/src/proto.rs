@@ -116,6 +116,9 @@ pub(crate) enum Msg {
     },
     OpsEnd,
     Done,
+    /// Client asks to keep the session open after the exchange: new local ops
+    /// travel immediately as `Ops` messages, no REQUEST needed (spec 7.1.7)
+    Live,
 }
 
 pub(crate) async fn write_frame<W>(w: &mut W, bytes: &[u8]) -> Result<()>

@@ -34,7 +34,7 @@ pub(crate) async fn accept_loop(inner: Arc<Inner>, listener: TcpListener) {
                 let inner = inner.clone();
                 tokio::spawn(async move {
                     stream.set_nodelay(true).ok();
-                    if let Err(e) = run_session(inner, stream, Role::Server).await {
+                    if let Err(e) = run_session(inner, stream, Role::Server, false).await {
                         eprintln!("[senku] session ended with error: {e}");
                     }
                 });
@@ -43,6 +43,52 @@ pub(crate) async fn accept_loop(inner: Arc<Inner>, listener: TcpListener) {
                 eprintln!("[senku] accept error: {e}");
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
+        }
+    }
+}
+
+/// Ops written by other processes against the same database (e.g. one-shot
+/// `senku-cli put` while a daemon serves) never pass through this engine's
+/// local_op, so they would miss the live-push fan-out. This pump picks them
+/// up from the journal and broadcasts them; receivers dedupe by op_id.
+pub(crate) async fn external_op_pump(inner: Arc<Inner>) {
+    let own = inner.device_id.clone();
+    let mut pushed = inner
+        .db
+        .with(|c| crate::db::meta_u64(c, "local_seq"))
+        .unwrap_or(None)
+        .unwrap_or(0);
+    let mut tick = tokio::time::interval(Duration::from_secs(2));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        if inner.is_shutdown() {
+            return;
+        }
+        if inner.outbound.receiver_count() == 0 {
+            continue;
+        }
+        let current = inner
+            .db
+            .with(|c| crate::db::meta_u64(c, "local_seq"))
+            .unwrap_or(None)
+            .unwrap_or(0);
+        if current <= pushed {
+            continue;
+        }
+        let ops = inner
+            .db
+            .with(|c| crate::oplog::ops_range(c, &own, pushed + 1, current, 10_000));
+        match ops {
+            Ok(ops) => {
+                for op in ops {
+                    if let Ok(wire) = WireOp::from_op(&op) {
+                        let _ = inner.outbound.send(Arc::new(wire));
+                    }
+                }
+                pushed = current;
+            }
+            Err(e) => eprintln!("[senku] external op pump: {e}"),
         }
     }
 }
@@ -132,13 +178,16 @@ async fn noise_handshake(
 
 /// One sync conversation (spec 7.1) inside a Noise_XX channel. Client speaks
 /// first; both sides exchange signed HELLOs, summaries, both request what
-/// they lack, both answer with op batches, then the client confirms with
-/// DONE and closes. Every received op goes through the same validate ->
-/// verify-signature -> append -> merge path, so redelivery is harmless.
+/// they lack, both answer with op batches. The client then sends the final
+/// word: `Done` closes, `Live` keeps the channel open for immediate op
+/// pushes (spec 7.1 step 7). Every received op goes through the same
+/// validate -> verify-signature -> append -> merge path, so redelivery is
+/// harmless.
 pub(crate) async fn run_session(
     inner: Arc<Inner>,
     stream: TcpStream,
     role: Role,
+    live: bool,
 ) -> Result<SyncStats> {
     let (mut ch, handshake_hash) =
         noise_handshake(stream, role, &inner.keys.noise_static()).await?;
@@ -146,16 +195,23 @@ pub(crate) async fn run_session(
 
     if role == Role::Client {
         ch.write_msg(&hello_msg(&inner, &handshake_hash)).await?;
-        expect_hello(&inner, &mut ch, &handshake_hash).await?;
+        let peer_device = expect_hello(&inner, &mut ch, &handshake_hash).await?;
         write_summary(&inner, &mut ch).await?;
         let peer = expect_summary(&mut ch).await?;
         send_request(&inner, &mut ch, &peer).await?;
         receive_ops(&inner, &mut ch, &mut stats).await?;
         let need = expect_request(&mut ch).await?;
         serve_need(&inner, &mut ch, &need, &mut stats).await?;
-        expect_done(&mut ch).await?;
+        // the client picks the final word; the server echoes it back as an
+        // ack, so by the time sync returns, the peer has applied everything
+        let final_word = if live { Msg::Live } else { Msg::Done };
+        ch.write_msg(&final_word).await?;
+        expect_echo(&mut ch, &final_word).await?;
+        if live {
+            spawn_live(inner.clone(), ch, peer_device);
+        }
     } else {
-        expect_hello(&inner, &mut ch, &handshake_hash).await?;
+        let peer_device = expect_hello(&inner, &mut ch, &handshake_hash).await?;
         ch.write_msg(&hello_msg(&inner, &handshake_hash)).await?;
         write_summary(&inner, &mut ch).await?;
         let peer = expect_summary(&mut ch).await?;
@@ -163,11 +219,116 @@ pub(crate) async fn run_session(
         serve_need(&inner, &mut ch, &need, &mut stats).await?;
         send_request(&inner, &mut ch, &peer).await?;
         receive_ops(&inner, &mut ch, &mut stats).await?;
-        ch.write_msg(&Msg::Done).await?;
+        match expect_msg::<Msg>(&mut ch).await? {
+            Msg::Done => {
+                ch.write_msg(&Msg::Done).await?;
+            }
+            Msg::Live => {
+                ch.write_msg(&Msg::Live).await?;
+                spawn_live(inner.clone(), ch, peer_device);
+            }
+            other => {
+                return Err(Error::Protocol(format!("expected DONE or LIVE, got {other:?}")))
+            }
+        }
     }
 
     inner.mark_synced();
     Ok(stats)
+}
+
+/// Live-push loop (spec 7.1 step 7): outbound local ops go out immediately
+/// as `Ops`; inbound `Ops` are processed exactly like a session batch. The
+/// loop ends on any error, on the peer's graceful close, or when either side
+/// of the link turns out revoked; the next session then starts from
+/// HELLO/SUMMARY again.
+async fn run_live(
+    inner: Arc<Inner>,
+    mut ch: Channel,
+    peer_device: String,
+    mut rx: tokio::sync::broadcast::Receiver<Arc<WireOp>>,
+) {
+    let peer = hex::decode(&peer_device).unwrap_or_default();
+    let revoked = || {
+        inner
+            .db
+            .with(|c| {
+                Ok(oplog::is_revoked(c, &peer) || oplog::is_revoked(c, &inner.device_id))
+            })
+            .unwrap_or(false)
+    };
+    // catch revocations even on an otherwise idle link
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                if revoked() {
+                    break;
+                }
+            }
+            outbound = rx.recv() => {
+                match outbound {
+                    Ok(op) => {
+                        if ch
+                            .write_msg(&Msg::Ops { ops: vec![(*op).clone()] })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        // a freshly written peer_revoke lands in the journal
+                        // before the broadcast; check after flushing it out
+                        if revoked() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        eprintln!(
+                            "[senku] live link to {peer_device} lagged by {n} ops; reconnecting"
+                        );
+                        break;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            inbound = ch.read_msg::<Msg>() => {
+                match inbound {
+                    Ok(Msg::Ops { ops }) => {
+                        if inner.apply_remote(&ops).is_err() {
+                            break;
+                        }
+                        if revoked() {
+                            break;
+                        }
+                    }
+                    Ok(Msg::Done) | Ok(Msg::Live) => break, // graceful close
+                    Ok(other) => {
+                        eprintln!("[senku] live link to {peer_device}: unexpected {other:?}");
+                        break;
+                    }
+                    Err(e) => {
+                        eprintln!("[senku] live link to {peer_device} ended: {e}");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    inner.remove_link(&peer_device);
+}
+
+fn spawn_live(inner: Arc<Inner>, ch: Channel, peer_device: String) {
+    if inner.is_shutdown() {
+        return;
+    }
+    let rx = inner.outbound.subscribe();
+    let inner_for_task = inner.clone();
+    let device_for_task = peer_device.clone();
+    let task = tokio::spawn(async move {
+        run_live(inner_for_task, ch, device_for_task, rx).await;
+    });
+    inner.register_link(&peer_device, task);
 }
 
 pub(crate) struct HelloData {
@@ -188,7 +349,8 @@ fn hello_msg(inner: &Inner, handshake_hash: &[u8; 32]) -> Msg {
     }
 }
 
-async fn expect_hello(inner: &Inner, ch: &mut Channel, handshake_hash: &[u8; 32]) -> Result<()> {
+/// Validate the peer's HELLO and record it; returns the peer's device_id hex.
+async fn expect_hello(inner: &Inner, ch: &mut Channel, handshake_hash: &[u8; 32]) -> Result<String> {
     match expect_msg::<Msg>(ch).await? {
         Msg::Hello { device_id, pubkey, name, protocol, sig } => {
             let hello = HelloData { device_id, pubkey, name, protocol, sig };
@@ -206,7 +368,7 @@ async fn expect_hello(inner: &Inner, ch: &mut Channel, handshake_hash: &[u8; 32]
             inner
                 .db
                 .with(|c| oplog::upsert_peer_hello(c, &dev, &pub_bytes, &hello.name, ts))?;
-            Ok(())
+            Ok(hello.device_id)
         }
         Msg::Deny { reason } => Err(Error::Protocol(format!("denied by peer: {reason}"))),
         other => Err(Error::Protocol(format!("expected HELLO, got {other:?}"))),
@@ -277,10 +439,16 @@ async fn expect_request(ch: &mut Channel) -> Result<Vec<Need>> {
     }
 }
 
-async fn expect_done(ch: &mut Channel) -> Result<()> {
+/// Wait for the server's echo of the final word (DONE or LIVE ack).
+async fn expect_echo(ch: &mut Channel, expected: &Msg) -> Result<()> {
+    let same = |m: &Msg| match (m, expected) {
+        (Msg::Done, Msg::Done) | (Msg::Live, Msg::Live) => true,
+        _ => false,
+    };
     match expect_msg::<Msg>(ch).await? {
-        Msg::Done => Ok(()),
-        other => Err(Error::Protocol(format!("expected DONE, got {other:?}"))),
+        m if same(&m) => Ok(()),
+        Msg::Deny { reason } => Err(Error::Protocol(format!("denied by peer: {reason}"))),
+        other => Err(Error::Protocol(format!("expected final-word echo, got {other:?}"))),
     }
 }
 

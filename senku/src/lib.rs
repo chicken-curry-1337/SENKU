@@ -3,6 +3,7 @@
 //! merge with LWW (milestone M1). See docs/senku-spec.md for the roadmap.
 
 mod db;
+mod discovery;
 mod identity;
 mod merge;
 
@@ -13,7 +14,8 @@ mod proto;
 mod sync;
 
 pub use engine::{
-    Change, ChangeCallback, ConflictInfo, Config, Engine, Origin, PeerInfo, Status, SyncStats,
+    Change, ChangeCallback, ConflictInfo, Config, DiscoveredPeer, Engine, Origin, PeerInfo, Status,
+    SyncStats,
 };
 pub use error::{Error, Result};
 pub use oplog::{Op, OpKind};

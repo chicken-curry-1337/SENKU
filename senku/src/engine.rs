@@ -1,12 +1,14 @@
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use tokio::net::TcpListener;
+use tokio::sync::broadcast;
 
 use crate::db::{self, Db};
 use crate::error::{Error, Result};
@@ -21,11 +23,14 @@ use crate::sync;
 pub struct Config {
     pub device_name: String,
     pub listen: Option<SocketAddr>,
+    /// Announce `_senku._tcp.local.` and auto-connect to discovered paired
+    /// peers (M2). Requires `listen`.
+    pub discover: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { device_name: "senku".into(), listen: None }
+        Config { device_name: "senku".into(), listen: None, discover: false }
     }
 }
 
@@ -54,12 +59,26 @@ pub struct SyncStats {
     pub rejected: u64,
 }
 
+/// A service seen via mDNS browsing (spec 11, M2: status shows found peers).
+#[derive(Debug, Clone, Serialize)]
+pub struct DiscoveredPeer {
+    pub instance: String,
+    pub device_id: Option<String>,
+    pub name: Option<String>,
+    pub addr: String,
+    pub seen: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Status {
     pub device_id: String,
     pub device_name: String,
     pub listen: Option<SocketAddr>,
     pub peers: Vec<PeerInfo>,
+    /// devices discovered through mDNS
+    pub discovered: Vec<DiscoveredPeer>,
+    /// device_ids with an open live-push connection
+    pub live: Vec<String>,
     pub pending_ops: u64,
     pub last_sync: Option<u64>,
 }
@@ -94,11 +113,19 @@ pub(crate) struct Inner {
     pub(crate) keys: Identity,
     subs: Mutex<Vec<Subscription>>,
     sync_mark: Mutex<SyncMark>,
+    /// fan-out of freshly created local ops to live links
+    pub(crate) outbound: broadcast::Sender<Arc<WireOp>>,
+    /// open live-push connections: peer device hex -> task
+    links: Mutex<BTreeMap<String, tokio::task::JoinHandle<()>>>,
+    /// services seen via mDNS, keyed by instance name
+    pub(crate) discovered: Mutex<BTreeMap<String, DiscoveredPeer>>,
+    shutdown: AtomicBool,
 }
 
 pub struct Engine {
     pub(crate) inner: Arc<Inner>,
     listener_task: Option<tokio::task::JoinHandle<()>>,
+    discovery_task: Option<tokio::task::JoinHandle<()>>,
     local_addr: Option<SocketAddr>,
 }
 
@@ -110,6 +137,7 @@ impl Engine {
         let (device_id, device_name, keys) = bootstrap_identity(&db, &config.device_name)?;
         bootstrap_counters(&db, &device_id)?;
 
+        let (outbound, _) = broadcast::channel(1024);
         let inner = Arc::new(Inner {
             db,
             device_id,
@@ -117,6 +145,10 @@ impl Engine {
             keys,
             subs: Mutex::new(Vec::new()),
             sync_mark: Mutex::new(SyncMark::default()),
+            outbound,
+            links: Mutex::new(BTreeMap::new()),
+            discovered: Mutex::new(BTreeMap::new()),
+            shutdown: AtomicBool::new(false),
         });
 
         let (listener_task, local_addr) = match config.listen {
@@ -127,10 +159,15 @@ impl Engine {
                 std_listener.set_nonblocking(true)?;
                 let listener = TcpListener::from_std(std_listener)?;
                 let task = tokio::spawn(sync::accept_loop(inner.clone(), listener));
+                let _pump = tokio::spawn(sync::external_op_pump(inner.clone()));
                 (Some(task), Some(actual))
             }
         };
-        Ok(Engine { inner, listener_task, local_addr })
+        let discovery_task = match (config.discover, local_addr) {
+            (true, Some(addr)) => Some(crate::discovery::spawn(inner.clone(), addr.port())?),
+            _ => None,
+        };
+        Ok(Engine { inner, listener_task, discovery_task, local_addr })
     }
 
     pub fn local_addr(&self) -> Option<SocketAddr> {
@@ -189,22 +226,49 @@ impl Engine {
             let peers = oplog::list_peers(c)?;
             let local_seq = db::meta_u64(c, "local_seq")?.unwrap_or(0);
             let mark = self.inner.sync_mark.lock().unwrap_or_else(|p| p.into_inner());
+            let discovered = self
+                .inner
+                .discovered
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .values()
+                .cloned()
+                .collect::<Vec<_>>();
+            let live = self
+                .inner
+                .links
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .filter(|(_, t)| !t.is_finished())
+                .map(|(d, _)| d.clone())
+                .collect::<Vec<_>>();
             Ok(Status {
                 device_id: hex::encode(&self.inner.device_id),
                 device_name: self.inner.device_name.clone(),
                 listen: self.local_addr,
                 peers,
+                discovered,
+                live,
                 pending_ops: local_seq.saturating_sub(mark.synced_seq.unwrap_or(0)),
                 last_sync: mark.last_sync,
             })
         })
     }
 
-    /// One-shot bidirectional sync session against a paired peer (spec 7.1).
+    /// One-shot bidirectional sync session against a paired peer (spec 7.1);
+    /// the connection closes with DONE afterwards.
     pub async fn sync_once(&self, addr: impl tokio::net::ToSocketAddrs) -> Result<SyncStats> {
         let stream = tokio::net::TcpStream::connect(addr).await?;
         stream.set_nodelay(true)?;
-        sync::run_session(self.inner.clone(), stream, sync::Role::Client).await
+        sync::run_session(self.inner.clone(), stream, sync::Role::Client, false).await
+    }
+
+    /// Connect to a peer and keep the session open (spec 7.1 step 7, 9.1):
+    /// after the exchange, new local ops are pushed to the peer immediately.
+    /// Also the manual fallback when mDNS is unavailable (Android hotspots).
+    pub async fn connect(&self, addr: impl tokio::net::ToSocketAddrs) -> Result<SyncStats> {
+        self.inner.clone().connect(addr).await
     }
 
     /// QR payload for pairing this device into another one: {v, name, pubkey,
@@ -242,7 +306,10 @@ impl Engine {
             device_id: device_id_hex.to_string(),
             reason: reason.to_string(),
         })?;
-        self.inner.local_op("peers", device_id_hex, OpKind::PeerRevoke, payload)
+        self.inner.local_op("peers", device_id_hex, OpKind::PeerRevoke, payload)?;
+        // the revoke op travels to live links by itself; each live task sees
+        // the revocation in the journal and tears its link down (spec 8.7)
+        Ok(())
     }
 
     pub fn list_conflicts(&self, collection: Option<&str>) -> Result<Vec<ConflictInfo>> {
@@ -278,17 +345,33 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        self.inner.shutdown.store(true, Ordering::SeqCst);
         if let Some(task) = &self.listener_task {
+            task.abort();
+        }
+        if let Some(task) = &self.discovery_task {
+            task.abort();
+        }
+        let links = self.inner.links.lock().unwrap_or_else(|p| p.into_inner());
+        for task in links.values() {
             task.abort();
         }
     }
 }
 
 impl Inner {
+    /// Live session as the connecting side; consumes the Arc because the
+    /// session (and its live link task) outlives the caller's stack frame.
+    pub(crate) async fn connect(self: Arc<Self>, addr: impl tokio::net::ToSocketAddrs) -> Result<SyncStats> {
+        let stream = tokio::net::TcpStream::connect(addr).await?;
+        stream.set_nodelay(true)?;
+        sync::run_session(self, stream, sync::Role::Client, true).await
+    }
+
     fn local_op(&self, collection: &str, doc_id: &str, kind: OpKind, payload: Vec<u8>) -> Result<()> {
         let device_id = self.device_id.clone();
         let keys = &self.keys;
-        let change = self.db.with_tx(|c| {
+        let (change, wire) = self.db.with_tx(|c| {
             let seq = next_local_seq(c, &device_id)?;
             let lamport = next_lamport(c)?;
             let mut op = Op {
@@ -308,10 +391,15 @@ impl Inner {
             }
             db::meta_set_u64(c, "local_seq", seq)?;
             db::meta_set_u64(c, "lamport", lamport)?;
-            apply_op_effects(c, &op, Origin::Local)
+            let change = apply_op_effects(c, &op, Origin::Local)?;
+            Ok((change, WireOp::from_op(&op)?))
         })?;
         if let Some(change) = change {
             self.notify(std::slice::from_ref(&change));
+        }
+        // live-push: fresh local ops leave immediately (spec 7.1 step 7)
+        if self.outbound.receiver_count() > 0 {
+            let _ = self.outbound.send(Arc::new(wire));
         }
         Ok(())
     }
@@ -379,6 +467,49 @@ impl Inner {
                 }
             }
         }
+    }
+
+    pub(crate) fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn register_link(&self, device: &str, task: tokio::task::JoinHandle<()>) {
+        let mut links = self.links.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(old) = links.insert(device.to_string(), task) {
+            old.abort();
+        }
+    }
+
+    pub(crate) fn remove_link(&self, device: &str) {
+        self.links.lock().unwrap_or_else(|p| p.into_inner()).remove(device);
+    }
+
+    pub(crate) fn has_live_link(&self, device: &str) -> bool {
+        self.links
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(device)
+            .map(|t| !t.is_finished())
+            .unwrap_or(false)
+    }
+
+    #[allow(dead_code)] // available for tests and future explicit teardown
+    pub(crate) fn close_links_to(&self, device_hex: &str) {
+        let mut links = self.links.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(task) = links.remove(device_hex) {
+            task.abort();
+        }
+    }
+
+    pub(crate) fn note_discovered(&self, peer: DiscoveredPeer) {
+        self.discovered
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(peer.instance.clone(), peer);
+    }
+
+    pub(crate) fn remove_discovered(&self, instance: &str) {
+        self.discovered.lock().unwrap_or_else(|p| p.into_inner()).remove(instance);
     }
 }
 
@@ -591,6 +722,9 @@ fn bootstrap_identity(db: &Db, config_name: &str) -> Result<(Vec<u8>, String, Id
             }
             db::meta_set_u64(c, "local_seq", seq)?;
             db::meta_set_u64(c, "lamport", lamport)?;
+            // register our own key in the peers registry, same as remote
+            // application would, so revocation of this device is trackable
+            apply_op_effects(c, &op, Origin::Local)?;
         }
         Ok((device_id, name, identity))
     })
@@ -615,8 +749,11 @@ mod tests {
     use serde_json::json;
 
     fn engine_in_dir(dir: &tempfile::TempDir) -> Engine {
-        Engine::open(dir.path().join("t.db"), Config { device_name: "t".into(), listen: None })
-            .unwrap()
+        Engine::open(
+            dir.path().join("t.db"),
+            Config { device_name: "t".into(), listen: None, discover: false },
+        )
+        .unwrap()
     }
 
     /// A foreign author with its own identity; announce introduces its key.
@@ -716,7 +853,9 @@ mod tests {
         let e = engine_in_dir(&dir);
         assert_eq!(e.op_count().unwrap(), 1, "announce must be the first op");
         let st = e.status().unwrap();
-        assert!(st.peers.is_empty(), "self-announce must not create a peers row");
+        let self_row = st.peers.iter().find(|p| p.device_id == e.device_id_hex());
+        let self_row = self_row.expect("own key sits in the peers registry");
+        assert!(!self_row.paired, "self row is known-tier only");
     }
 
     #[test]
@@ -734,11 +873,14 @@ mod tests {
         let (applied2, _) = e.inner.apply_remote(&[op_w]).unwrap();
         assert_eq!(applied2, 0);
         assert_eq!(e.op_count().unwrap(), 3);
-        // the announce recorded the author in the known tier
+        // the announce recorded the author in the known tier (plus our own
+        // self-registry row from bootstrap)
         let peers = e.status().unwrap().peers;
-        assert_eq!(peers.len(), 1);
-        assert_eq!(peers[0].device_id, hex::encode(author.device_id()));
-        assert!(!peers[0].paired);
+        let author_row = peers
+            .iter()
+            .find(|p| p.device_id == hex::encode(author.device_id()))
+            .expect("author in registry");
+        assert!(!author_row.paired);
     }
 
     #[test]
@@ -824,7 +966,8 @@ mod tests {
         op.sig = attacker.sign(&op.canonical_bytes());
         let (applied, rejected) = e.inner.apply_remote(&[WireOp::from_op(&op).unwrap()]).unwrap();
         assert_eq!((applied, rejected), (0, 1));
-        assert!(e.status().unwrap().peers.is_empty());
+        let peers = e.status().unwrap().peers;
+        assert!(!peers.iter().any(|p| p.device_id == hex::encode(victim.device_id())));
     }
 
     #[test]
@@ -838,7 +981,11 @@ mod tests {
         e.revoke_peer(&hex::encode(target.device_id()), "lost").unwrap();
         assert_eq!(e.op_count().unwrap(), before + 1);
         let peers = e.status().unwrap().peers;
-        assert!(peers[0].revoked);
+        let target_row = peers
+            .iter()
+            .find(|p| p.device_id == hex::encode(target.device_id()))
+            .expect("target row");
+        assert!(target_row.revoked);
     }
 
     #[test]

@@ -15,6 +15,7 @@ hex = "0.4"
 ed25519-dalek = "2"
 snow = "0.9"
 getrandom = "0.3"
+mdns-sd = "0.23.0"
 
 [dev-dependencies]
 tempfile = "3"

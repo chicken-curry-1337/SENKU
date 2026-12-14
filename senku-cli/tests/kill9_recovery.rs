@@ -30,7 +30,7 @@ async fn kill9_mid_sync_recovers_and_resyncs() -> anyhow::Result<()> {
 
     let server_err = dir.path().join("serve.err");
     let mut server = Command::new(BIN)
-        .args(["serve", "--db"])
+        .args(["serve", "--no-mdns", "--db"])
         .arg(&db_a)
         .args(["--addr", "127.0.0.1:0"])
         .stdout(Stdio::piped())

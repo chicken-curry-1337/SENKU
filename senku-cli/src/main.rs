@@ -17,10 +17,13 @@ enum Command {
     Serve {
         #[arg(long)]
         db: PathBuf,
-        #[arg(long, default_value = "127.0.0.1:0")]
+        #[arg(long, default_value = "0.0.0.0:0")]
         addr: String,
         #[arg(long, default_value = "senku")]
         name: String,
+        /// disable mDNS announcement/browsing (manual connect only)
+        #[arg(long)]
+        no_mdns: bool,
     },
     /// Write a document locally (value is JSON; plain strings are accepted)
     Put {
@@ -108,18 +111,23 @@ fn open_local(db: &PathBuf) -> Result<Engine> {
 #[tokio::main]
 async fn main() -> Result<()> {
     match Cli::parse().command {
-        Command::Serve { db, addr, name } => {
+        Command::Serve { db, addr, name, no_mdns } => {
             let addr = addr
                 .parse::<std::net::SocketAddr>()
                 .context("invalid --addr, expected ip:port")?;
             let engine = Engine::open(
                 &db,
-                Config { device_name: name, listen: Some(addr) },
+                Config { device_name: name, listen: Some(addr), discover: !no_mdns },
             )
             .context("open engine")?;
             let bound = engine.local_addr().context("listener missing")?;
             println!("listening on {bound}");
             println!("device {}", engine.device_id_hex());
+            if no_mdns {
+                println!("mdns disabled; peers can connect manually to this address");
+            } else {
+                println!("mdns announcing _senku._tcp.local. (find paired peers automatically)");
+            }
             tokio::signal::ctrl_c().await.context("wait for ctrl-c")?;
             Ok(())
         }

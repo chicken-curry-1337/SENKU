@@ -11,6 +11,7 @@ fn open(dir: &tempfile::TempDir, name: &str, listen: bool) -> senku::Result<Engi
         } else {
             None
         },
+        discover: false,
     };
     Engine::open(dir.path().join("senku.db"), cfg)
 }
@@ -154,6 +155,10 @@ async fn status_reports_pending_ops() {
     // announce + 2 unsent puts
     assert_eq!(st.pending_ops, 3);
     assert_eq!(st.last_sync, None);
-    assert!(st.peers.is_empty());
+    // only our own registry row — no peers yet, nothing discovered, no links
+    assert_eq!(st.peers.len(), 1);
+    assert_eq!(st.peers[0].device_id, e.device_id_hex());
+    assert!(st.discovered.is_empty());
+    assert!(st.live.is_empty());
     let _unused: Option<Value> = None;
 }
