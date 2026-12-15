@@ -60,6 +60,16 @@ const MIGRATIONS: &[&str] = &[
     "
     ALTER TABLE peers ADD COLUMN paired INTEGER NOT NULL DEFAULT 0;
     ",
+    // v3: what each peer has seen of each author's journal (delivered in
+    // SUMMARY of every session) — the watermark compaction trims to
+    "
+    CREATE TABLE peer_progress (
+      peer   BLOB NOT NULL,
+      author BLOB NOT NULL,
+      last_seq INTEGER NOT NULL,
+      PRIMARY KEY (peer, author)
+    );
+    ",
 ];
 
 pub(crate) struct Db {
@@ -183,8 +193,8 @@ mod tests {
             let db = Db::open(&path).unwrap();
             db.with(|c| {
                 let v = meta_get(c, "schema_version").unwrap().unwrap();
-                assert_eq!(String::from_utf8_lossy(&v).trim(), "2");
-                for table in ["ops", "docs", "conflicts", "peers"] {
+                assert_eq!(String::from_utf8_lossy(&v).trim(), "3");
+                for table in ["ops", "docs", "conflicts", "peers", "peer_progress"] {
                     let n: i64 = c
                         .query_row(
                             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
@@ -201,7 +211,7 @@ mod tests {
         let db2 = Db::open(&path).unwrap();
         db2.with(|c| {
             let v = meta_get(c, "schema_version").unwrap().unwrap();
-            assert_eq!(String::from_utf8_lossy(&v).trim(), "2");
+            assert_eq!(String::from_utf8_lossy(&v).trim(), "3");
             Ok(())
         })
         .unwrap();

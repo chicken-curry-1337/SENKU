@@ -131,6 +131,13 @@ pub(crate) enum Msg {
     Ops {
         ops: Vec<WireOp>,
     },
+    /// One UTF-8 chunk of the serialized SnapshotBody (spec 7.2), sent when a
+    /// requested range falls below the compaction watermark.
+    SnapshotChunk {
+        idx: u32,
+        total: u32,
+        data: String,
+    },
     OpsEnd,
     Done,
     /// Client asks to keep the session open after the exchange: new local ops

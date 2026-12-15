@@ -17,6 +17,11 @@ pub(crate) fn is_crdt_state(state: &[u8]) -> bool {
     state.starts_with(STATE_MAGIC)
 }
 
+/// The update payload inside a stored CRDT state blob.
+pub(crate) fn state_payload(state: &[u8]) -> Option<&[u8]> {
+    state.strip_prefix(STATE_MAGIC)
+}
+
 pub(crate) struct CrdtDoc {
     doc: Doc,
 }

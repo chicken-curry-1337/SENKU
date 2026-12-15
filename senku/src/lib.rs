@@ -2,12 +2,14 @@
 //! truth; peers exchange signed oplog deltas over Noise-encrypted TCP and
 //! merge with LWW (milestone M1). See docs/senku-spec.md for the roadmap.
 
+pub mod bridge;
 pub mod crdt;
 mod db;
 mod discovery;
 pub mod folder;
 mod identity;
 mod merge;
+mod snapshot;
 
 pub mod engine;
 pub mod error;

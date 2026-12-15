@@ -6,7 +6,7 @@ deltas directly over TCP and merge deterministically. No mandatory server.
 
 Full roadmap and protocol spec: [`docs/senku-spec.md`](docs/senku-spec.md).
 
-**Status: milestone M3** — CRDT text + folder mode:
+**Status: milestone M4** — async catch-up, depot, HTTP bridge, compaction:
 
 - append-only oplog in SQLite (WAL), `schema_version` migrations
 - LWW merge by `(lamport, device_id)`; losing values are parked in the
@@ -41,8 +41,16 @@ Full roadmap and protocol spec: [`docs/senku-spec.md`](docs/senku-spec.md).
 - crash safety: `kill -9` mid-sync is recovered by SQLite WAL; a new session
   resumes from the last applied op
 
-Not yet (later milestones, see spec §11): depot/relay/compaction + HTTP
-bridge (M4), wrappers (M5), Obsidian plugin (M5.2), BLE (M6).
+- **depot mode (M4):** `serve --depot` = always-online peer with the bridge;
+  clients pass `--depot-addr ip:port` and keep reconnecting in the background
+- **HTTP bridge (M4):** HTTPS (self-signed, fingerprint pinned) + Bearer
+  token; `/status /pull /push /pair /snapshot` for clients without sockets
+- **compaction (M4):** `senku-cli compact` trims the journal to the watermark
+  of recently seen peers; anyone below it bootstraps via a signed SNAPSHOT
+
+Not yet (later milestones, see spec §11): libp2p relay for different networks
+without port forwarding (deferred — needs a public-IP relay host), wrappers
+(M5), Obsidian plugin (M5.2), BLE (M6).
 
 ## Build and test
 
@@ -54,8 +62,11 @@ cargo test --workspace
 ## CLI
 
 ```
-senku-cli serve    --db a.db [--addr 0.0.0.0:0] [--name laptop] [--no-mdns]
-senku-cli folder   --db a.db --dir ~/Notes [--addr 0.0.0.0:0] [--no-mdns]
+senku-cli serve    --db a.db [--addr 0.0.0.0:0] [--name laptop] [--no-mdns] \
+                   [--depot] [--bridge 0.0.0.0:8791] [--depot-addr ip:port]
+senku-cli folder   --db a.db --dir ~/Notes [--depot-addr ip:port] [--bridge ...]
+senku-cli compact  --db a.db        # trim journal to peer watermark
+senku-cli bridge-info --db a.db     # token + TLS fingerprint
 senku-cli pair     --db a.db [--payload]     # pairing payload + QR art
 senku-cli add-peer --db b.db --qr '<payload from pair>'
 senku-cli put      --db a.db --collection notes --doc plan.md --value '{"v":1}'

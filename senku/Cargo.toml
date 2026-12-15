@@ -18,7 +18,12 @@ getrandom = "0.3"
 mdns-sd = "0.23.0"
 yrs = "0.28.2"
 notify = "9.0.0"
+axum = "0.8.9"
+axum-server = { version = "0.9.2", features = ["tls-rustls"] }
+rcgen = "0.14.12"
 
 [dev-dependencies]
+rustls = "0.23.49"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio-rustls = "0.26.6"

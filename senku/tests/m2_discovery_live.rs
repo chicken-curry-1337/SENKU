@@ -18,6 +18,7 @@ fn open(dir: &tempfile::TempDir, name: &str, listen: bool, discover: bool) -> se
             None
         },
         discover,
+        ..Default::default()
     };
     Engine::open(dir.path().join("senku.db"), cfg)
 }

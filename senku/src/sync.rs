@@ -198,8 +198,9 @@ pub(crate) async fn run_session(
         let peer_device = expect_hello(&inner, &mut ch, &handshake_hash).await?;
         write_summary(&inner, &mut ch).await?;
         let peer = expect_summary(&mut ch).await?;
+        record_progress(&inner, &peer_device, &peer);
         send_request(&inner, &mut ch, &peer).await?;
-        receive_ops(&inner, &mut ch, &mut stats).await?;
+        receive_ops(&inner, &mut ch, &peer_device, &mut stats).await?;
         let need = expect_request(&mut ch).await?;
         serve_need(&inner, &mut ch, &need, &mut stats).await?;
         // the client picks the final word; the server echoes it back as an
@@ -215,10 +216,11 @@ pub(crate) async fn run_session(
         ch.write_msg(&hello_msg(&inner, &handshake_hash)).await?;
         write_summary(&inner, &mut ch).await?;
         let peer = expect_summary(&mut ch).await?;
+        record_progress(&inner, &peer_device, &peer);
         let need = expect_request(&mut ch).await?;
         serve_need(&inner, &mut ch, &need, &mut stats).await?;
         send_request(&inner, &mut ch, &peer).await?;
-        receive_ops(&inner, &mut ch, &mut stats).await?;
+        receive_ops(&inner, &mut ch, &peer_device, &mut stats).await?;
         match expect_msg::<Msg>(&mut ch).await? {
             Msg::Done => {
                 ch.write_msg(&Msg::Done).await?;
@@ -506,10 +508,26 @@ async fn serve_need(
 ) -> Result<()> {
     let mut batch: Vec<WireOp> = Vec::new();
     let mut batch_bytes = 0usize;
+    let mut snapshot_sent = false;
     for n in need {
         let dev = hex::decode(&n.device)
             .map_err(|_| Error::Protocol("bad device hex in REQUEST".into()))?;
+        let compact_upto = inner
+            .db
+            .with(|c| oplog::compact_upto(c))?
+            .get(&n.device)
+            .copied()
+            .unwrap_or(0);
         let mut from = n.from_seq.max(1);
+        if from <= compact_upto {
+            // the range is below the watermark: the journal is gone, answer
+            // with a signed snapshot and continue with the tail (spec 7.1-3)
+            if !snapshot_sent {
+                send_snapshot(inner, ch).await?;
+                snapshot_sent = true;
+            }
+            from = compact_upto + 1;
+        }
         loop {
             let ops = inner
                 .db
@@ -538,7 +556,47 @@ async fn serve_need(
     ch.write_msg(&Msg::OpsEnd).await
 }
 
-async fn receive_ops(inner: &Inner, ch: &mut Channel, stats: &mut SyncStats) -> Result<()> {
+/// Serialize the signed snapshot and send it in Noise-safe chunks.
+async fn send_snapshot(inner: &Inner, ch: &mut Channel) -> Result<()> {
+    let body = crate::snapshot::build(inner)?;
+    let bytes = serde_json::to_vec(&body)?;
+    const SNAP_CHUNK: usize = 24_000;
+    let total = bytes.len().div_ceil(SNAP_CHUNK).max(1) as u32;
+    for (idx, piece) in bytes.chunks(SNAP_CHUNK).enumerate() {
+        let msg = Msg::SnapshotChunk {
+            idx: idx as u32,
+            total,
+            data: String::from_utf8(piece.to_vec())
+                .map_err(|_| Error::Protocol("snapshot chunk not utf8".into()))?,
+        };
+        ch.write_msg(&msg).await?;
+    }
+    if bytes.is_empty() {
+        // defensive: an empty body still needs its (empty) first chunk
+        ch.write_msg(&Msg::SnapshotChunk { idx: 0, total: 1, data: String::new() }).await?;
+    }
+    Ok(())
+}
+
+fn record_progress(inner: &Inner, peer_device_hex: &str, counts: &BTreeMap<String, SummaryEntry>) {
+    if let Ok(peer) = hex::decode(peer_device_hex) {
+        if let Err(e) = inner
+            .db
+            .with(|c| oplog::record_peer_progress(c, &peer, counts))
+        {
+            eprintln!("[senku] failed to record peer progress: {e}");
+        }
+    }
+}
+
+async fn receive_ops(
+    inner: &Inner,
+    ch: &mut Channel,
+    peer_device: &str,
+    stats: &mut SyncStats,
+) -> Result<()> {
+    let mut snap_chunks: BTreeMap<u32, String> = BTreeMap::new();
+    let mut snap_total: Option<u32> = None;
     loop {
         match expect_msg::<Msg>(ch).await? {
             Msg::Ops { ops } => {
@@ -547,10 +605,27 @@ async fn receive_ops(inner: &Inner, ch: &mut Channel, stats: &mut SyncStats) -> 
                 stats.applied += applied as u64;
                 stats.rejected += rejected as u64;
             }
+            Msg::SnapshotChunk { idx, total, data } => {
+                if snap_total.is_some_and(|t| t != total) {
+                    return Err(Error::Protocol("inconsistent snapshot chunks".into()));
+                }
+                snap_total = Some(total);
+                snap_chunks.insert(idx, data);
+                if snap_chunks.len() == total as usize {
+                    let mut bytes = Vec::new();
+                    for (_, piece) in snap_chunks.range(0..total) {
+                        bytes.extend_from_slice(piece.as_bytes());
+                    }
+                    let body: crate::snapshot::SnapshotBody = serde_json::from_slice(&bytes)?;
+                    crate::snapshot::apply(inner, &body, peer_device)?;
+                    snap_chunks.clear();
+                    snap_total = None;
+                }
+            }
             Msg::OpsEnd => return Ok(()),
             other => {
                 return Err(Error::Protocol(format!(
-                    "expected OPS or OPS_END, got {other:?}"
+                    "expected OPS, SNAPSHOT_CHUNK or OPS_END, got {other:?}"
                 )))
             }
         }

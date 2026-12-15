@@ -26,11 +26,22 @@ pub struct Config {
     /// Announce `_senku._tcp.local.` and auto-connect to discovered paired
     /// peers (M2). Requires `listen`.
     pub discover: bool,
+    /// Keep reconnecting to a depot at this address (spec 11, M4): an
+    /// always-online peer for asynchronous catch-up.
+    pub depot: Option<SocketAddr>,
+    /// Serve the HTTP bridge (TLS, Bearer) on this address (spec 9.2, M4).
+    pub bridge: Option<SocketAddr>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { device_name: "senku".into(), listen: None, discover: false }
+        Config {
+            device_name: "senku".into(),
+            listen: None,
+            discover: false,
+            depot: None,
+            bridge: None,
+        }
     }
 }
 
@@ -79,8 +90,16 @@ pub struct Status {
     pub discovered: Vec<DiscoveredPeer>,
     /// device_ids with an open live-push connection
     pub live: Vec<String>,
+    /// journal truncation marks per author (spec 7.2)
+    pub compacted: BTreeMap<String, u64>,
     pub pending_ops: u64,
     pub last_sync: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq)]
+pub struct CompactionStats {
+    pub pruned: u64,
+    pub authors: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -126,7 +145,9 @@ pub struct Engine {
     pub(crate) inner: Arc<Inner>,
     listener_task: Option<tokio::task::JoinHandle<()>>,
     discovery_task: Option<tokio::task::JoinHandle<()>>,
+    depot_task: Option<tokio::task::JoinHandle<()>>,
     local_addr: Option<SocketAddr>,
+    bridge_addr: Option<SocketAddr>,
 }
 
 /// Opening with `config.listen` set requires an active tokio runtime: the
@@ -167,7 +188,15 @@ impl Engine {
             (true, Some(addr)) => Some(crate::discovery::spawn(inner.clone(), addr.port())?),
             _ => None,
         };
-        Ok(Engine { inner, listener_task, discovery_task, local_addr })
+        let depot_task = config.depot.map(|addr| {
+            let inner = inner.clone();
+            tokio::spawn(async move { depot_loop(inner, addr).await })
+        });
+        let bridge_addr = match config.bridge {
+            Some(addr) => Some(crate::bridge::spawn(inner.clone(), addr)?),
+            None => None,
+        };
+        Ok(Engine { inner, listener_task, discovery_task, depot_task, local_addr, bridge_addr })
     }
 
     pub fn local_addr(&self) -> Option<SocketAddr> {
@@ -271,37 +300,30 @@ impl Engine {
     }
 
     pub fn status(&self) -> Result<Status> {
+        let mut st = self.inner.status_base()?;
+        st.listen = self.local_addr;
+        Ok(st)
+    }
+
+    /// Bridge material for pairing strings: Bearer token + TLS fingerprint.
+    pub fn bridge_info(&self) -> Result<crate::bridge::BridgeInfo> {
+        crate::bridge::bridge_material(&self.inner)
+    }
+
+    /// Local address the HTTP bridge is serving on (if configured).
+    pub fn bridge_addr(&self) -> Option<SocketAddr> {
+        self.bridge_addr
+    }
+
+    /// All ops of this device in wire JSON form — the building block for
+    /// bridge clients (POST /push bodies, spec 9.2).
+    pub fn export_ops(&self) -> Result<Vec<serde_json::Value>> {
         self.inner.db.with(|c| {
-            let peers = oplog::list_peers(c)?;
-            let local_seq = db::meta_u64(c, "local_seq")?.unwrap_or(0);
-            let mark = self.inner.sync_mark.lock().unwrap_or_else(|p| p.into_inner());
-            let discovered = self
-                .inner
-                .discovered
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .values()
-                .cloned()
-                .collect::<Vec<_>>();
-            let live = self
-                .inner
-                .links
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .iter()
-                .filter(|(_, t)| !t.is_finished())
-                .map(|(d, _)| d.clone())
-                .collect::<Vec<_>>();
-            Ok(Status {
-                device_id: hex::encode(&self.inner.device_id),
-                device_name: self.inner.device_name.clone(),
-                listen: self.local_addr,
-                peers,
-                discovered,
-                live,
-                pending_ops: local_seq.saturating_sub(mark.synced_seq.unwrap_or(0)),
-                last_sync: mark.last_sync,
-            })
+            let upto = oplog::max_seq(c, &self.inner.device_id)?;
+            let ops = oplog::ops_range(c, &self.inner.device_id, 1, upto, 100_000)?;
+            ops.iter()
+                .map(|op| Ok(serde_json::to_value(&crate::proto::WireOp::from_op(op)?)?))
+                .collect()
         })
     }
 
@@ -329,14 +351,7 @@ impl Engine {
     /// Enroll the device described by a QR payload: its pubkey joins the
     /// allow-list (paired tier). Until this happens the peer gets DENY.
     pub fn add_peer(&self, qr_payload: &str) -> Result<()> {
-        let p = identity::parse_pairing(qr_payload)?;
-        let pubkey = hex::decode(&p.pubkey)
-            .map_err(|_| Error::InvalidOp("bad pubkey hex".into()))?;
-        let device_id = identity::device_id_of(&pubkey);
-        self.inner
-            .db
-            .with_tx(|c| oplog::add_paired_peer(c, &device_id, &pubkey, &p.name))?;
-        Ok(())
+        self.inner.add_peer_inner(qr_payload)
     }
 
     /// Revoke a lost device (spec 8.7): mark locally and emit a signed
@@ -385,6 +400,44 @@ impl Engine {
         self.inner.db.with(|c| oplog::op_count(c))
     }
 
+    /// Compaction (spec 11, M4): trim the journal up to the watermark of all
+    /// paired peers seen within `stale_after`. Silent devices fall outside
+    /// the watermark and catch up via snapshot on return — that is what
+    /// makes trimming safe (spec 7.2).
+    pub fn compact_stale_after(&self, stale_after: std::time::Duration) -> Result<CompactionStats> {
+        let seen_after = (now_secs().saturating_sub(stale_after.as_secs())) as i64;
+        self.inner.db.with_tx(|c| {
+            let summary = oplog::summary(c)?;
+            let mut upto = oplog::compact_upto(c)?;
+            let mut chains = oplog::compact_chains(c)?;
+            let mut stats = CompactionStats { pruned: 0, authors: 0 };
+            for (dev_hex, entry) in &summary {
+                let Some(watermark) =
+                    oplog::peer_progress_watermark(c, &hex::decode(dev_hex).unwrap_or_default(), seen_after)?
+                else {
+                    continue;
+                };
+                let old = upto.get(dev_hex).copied().unwrap_or(0);
+                let cutoff = watermark.min(entry.last_seq);
+                if cutoff > old {
+                    let chain = oplog::chain_at(c, &hex::decode(dev_hex).unwrap_or_default(), cutoff)?;
+                    let pruned = oplog::prune_ops(c, &hex::decode(dev_hex).unwrap_or_default(), cutoff)?;
+                    upto.insert(dev_hex.clone(), cutoff);
+                    chains.insert(dev_hex.clone(), hex::encode(chain));
+                    stats.pruned += pruned;
+                    stats.authors += 1;
+                }
+            }
+            oplog::set_compaction(c, &upto, &chains)?;
+            Ok(stats)
+        })
+    }
+
+    /// Compaction with a one-week staleness horizon.
+    pub fn compact(&self) -> Result<CompactionStats> {
+        self.compact_stale_after(std::time::Duration::from_secs(7 * 24 * 3600))
+    }
+
     pub fn integrity_check(&self) -> Result<String> {
         self.inner.db.with(|c| {
             Ok(c.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))?)
@@ -401,9 +454,30 @@ impl Drop for Engine {
         if let Some(task) = &self.discovery_task {
             task.abort();
         }
+        if let Some(task) = &self.depot_task {
+            task.abort();
+        }
         let links = self.inner.links.lock().unwrap_or_else(|p| p.into_inner());
         for task in links.values() {
             task.abort();
+        }
+    }
+}
+
+/// Background catch-up against a depot (spec 11, M4): keep a live session to
+/// the depot address, reconnecting after failures and idle periods. Repeated
+/// sessions are harmless: ops are idempotent and the link registry replaces
+/// the previous channel.
+async fn depot_loop(inner: Arc<Inner>, addr: SocketAddr) {
+    loop {
+        if inner.is_shutdown() {
+            return;
+        }
+        if let Err(e) = inner.clone().connect(addr).await {
+            eprintln!("[senku] depot {addr} unreachable: {e}");
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        } else {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         }
     }
 }
@@ -491,6 +565,60 @@ impl Inner {
         })?;
         self.notify(&changes);
         Ok((applied, rejected))
+    }
+
+    pub(crate) fn status_base(&self) -> Result<Status> {
+        let mark = self.sync_mark.lock().unwrap_or_else(|p| p.into_inner());
+        let local_seq_mark = mark.synced_seq.unwrap_or(0);
+        let last_sync = mark.last_sync;
+        drop(mark);
+        self.db.with(|c| {
+            let peers = oplog::list_peers(c)?;
+            let local_seq = db::meta_u64(c, "local_seq")?.unwrap_or(0);
+            let discovered = self
+                .discovered
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .values()
+                .cloned()
+                .collect::<Vec<_>>();
+            let live = self
+                .links
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .filter(|(_, t)| !t.is_finished())
+                .map(|(d, _)| d.clone())
+                .collect::<Vec<_>>();
+            let compacted = oplog::compact_upto(c)?;
+            Ok(Status {
+                device_id: hex::encode(&self.device_id),
+                device_name: self.device_name.clone(),
+                listen: None,
+                peers,
+                discovered,
+                live,
+                compacted,
+                pending_ops: local_seq.saturating_sub(local_seq_mark),
+                last_sync,
+            })
+        })
+    }
+
+    /// Pairing enrollment usable from the bridge (no Engine handle needed).
+    pub(crate) fn add_peer_inner(&self, qr_payload: &str) -> Result<()> {
+        let p = identity::parse_pairing(qr_payload)?;
+        let pubkey = hex::decode(&p.pubkey)
+            .map_err(|_| Error::InvalidOp("bad pubkey hex".into()))?;
+        let device_id = identity::device_id_of(&pubkey);
+        self.db
+            .with_tx(|c| oplog::add_paired_peer(c, &device_id, &pubkey, &p.name))?;
+        Ok(())
+    }
+
+    /// Status as JSON for the bridge.
+    pub(crate) fn status_json(&self) -> Result<serde_json::Value> {
+        serde_json::to_value(self.status_base()?).map_err(Into::into)
     }
 
     pub(crate) fn mark_synced(&self) {
@@ -868,7 +996,7 @@ mod tests {
     fn engine_in_dir(dir: &tempfile::TempDir) -> Engine {
         Engine::open(
             dir.path().join("t.db"),
-            Config { device_name: "t".into(), listen: None, discover: false },
+            Config { device_name: "t".into(), ..Default::default() },
         )
         .unwrap()
     }

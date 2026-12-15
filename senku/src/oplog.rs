@@ -237,7 +237,11 @@ pub(crate) fn op_count(conn: &Connection) -> Result<u64> {
 
 /// Per-device {last_seq, count, chain} for the SUMMARY message; the chain is
 /// folded in seq order, so arrival order on this device does not matter.
+/// After compaction the fold starts from the stored chain base and last_seq
+/// never falls below compact_upto (spec 7.2).
 pub(crate) fn summary(conn: &Connection) -> Result<BTreeMap<String, SummaryEntry>> {
+    let upto = compact_upto(conn)?;
+    let chains = compact_chains(conn)?;
     let mut stmt = conn.prepare(&format!(
         "SELECT {OPS_COLUMNS} FROM ops ORDER BY device_id, {SEQ_EXPR}"
     ))?;
@@ -251,12 +255,36 @@ pub(crate) fn summary(conn: &Connection) -> Result<BTreeMap<String, SummaryEntry
     let mut accs: BTreeMap<Vec<u8>, Acc> = BTreeMap::new();
     for row in rows {
         let op = row.map_err(map_row_err)?;
+        let dev_hex = hex::encode(&op.device_id);
+        let base_seq = upto.get(&dev_hex).copied().unwrap_or(0);
+        let base_chain = chains
+            .get(&dev_hex)
+            .and_then(|c| hex::decode(c).ok())
+            .and_then(|b| b.try_into().ok())
+            .unwrap_or_else(chain_zero);
         let acc = accs
             .entry(op.device_id.clone())
-            .or_insert(Acc { last_seq: 0, count: 0, chain: chain_zero() });
+            .or_insert(Acc { last_seq: base_seq, count: 0, chain: base_chain });
         acc.chain = chain_step(&acc.chain, &op);
         acc.last_seq = acc.last_seq.max(op.seq);
         acc.count += 1;
+    }
+    // fully-compacted authors have no ops rows left, but peers still need to
+    // learn their watermark (and request a snapshot below it)
+    for (dev_hex, seq) in &upto {
+        if *seq == 0 {
+            continue;
+        }
+        let Ok(dev) = hex::decode(dev_hex) else { continue };
+        accs.entry(dev).or_insert_with(|| Acc {
+            last_seq: *seq,
+            count: 0,
+            chain: chains
+                .get(dev_hex)
+                .and_then(|c| hex::decode(c).ok())
+                .and_then(|b| b.try_into().ok())
+                .unwrap_or_else(chain_zero),
+        });
     }
 
     Ok(accs
@@ -272,6 +300,113 @@ pub(crate) fn summary(conn: &Connection) -> Result<BTreeMap<String, SummaryEntry
             )
         })
         .collect())
+}
+
+// --- compaction support (spec 6.1 meta keys, 7.2) ---
+
+pub(crate) fn compact_upto(conn: &Connection) -> Result<BTreeMap<String, u64>> {
+    Ok(match crate::db::meta_get(conn, "compact_upto")? {
+        Some(bytes) => serde_json::from_slice(&bytes)?,
+        None => BTreeMap::new(),
+    })
+}
+
+pub(crate) fn compact_chains(conn: &Connection) -> Result<BTreeMap<String, String>> {
+    Ok(match crate::db::meta_get(conn, "compact_chain")? {
+        Some(bytes) => serde_json::from_slice(&bytes)?,
+        None => BTreeMap::new(),
+    })
+}
+
+pub(crate) fn set_compaction(
+    conn: &Connection,
+    upto: &BTreeMap<String, u64>,
+    chains: &BTreeMap<String, String>,
+) -> Result<()> {
+    crate::db::meta_set(conn, "compact_upto", &serde_json::to_vec(upto)?)?;
+    crate::db::meta_set(conn, "compact_chain", &serde_json::to_vec(chains)?)?;
+    Ok(())
+}
+
+/// Author chain value at `seq`, folding from the stored compaction base.
+pub(crate) fn chain_at(conn: &Connection, author: &[u8], seq: u64) -> Result<[u8; 32]> {
+    let author_hex = hex::encode(author);
+    let upto = compact_upto(conn)?;
+    let chains = compact_chains(conn)?;
+    let mut chain: [u8; 32] = chains
+        .get(&author_hex)
+        .and_then(|c| hex::decode(c).ok())
+        .and_then(|b| b.try_into().ok())
+        .unwrap_or_else(chain_zero);
+    let from = upto.get(&author_hex).copied().unwrap_or(0) + 1;
+    let mut cursor = from;
+    while cursor <= seq {
+        let ops = ops_range(conn, author, cursor, seq, 500)?;
+        let Some(last) = ops.last().map(|o| o.seq) else { break };
+        for op in &ops {
+            chain = chain_step(&chain, op);
+        }
+        cursor = last + 1;
+    }
+    Ok(chain)
+}
+
+/// Delete an author's ops up to `seq` (inclusive); returns how many went.
+pub(crate) fn prune_ops(conn: &Connection, author: &[u8], seq: u64) -> Result<u64> {
+    let deleted = conn.execute(
+        &format!(
+            "DELETE FROM ops WHERE device_id = ?1 AND {SEQ_EXPR} <= ?2"
+        ),
+        params![author, seq as i64],
+    )? as u64;
+    Ok(deleted)
+}
+
+/// Record what the peer has of every author's journal, as delivered in its
+/// SUMMARY (spec 7.1 step 2) — the input for compaction watermarks.
+pub(crate) fn record_peer_progress(
+    conn: &Connection,
+    peer: &[u8],
+    counts: &BTreeMap<String, SummaryEntry>,
+) -> Result<()> {
+    for (author_hex, entry) in counts {
+        let Ok(author) = hex::decode(author_hex) else { continue };
+        conn.execute(
+            "INSERT INTO peer_progress(peer, author, last_seq) VALUES(?1, ?2, ?3)
+             ON CONFLICT(peer, author) DO UPDATE SET last_seq = MAX(last_seq, excluded.last_seq)",
+            params![peer, author, entry.last_seq as i64],
+        )?;
+    }
+    Ok(())
+}
+
+/// Watermark for an author: the minimum last_seq that every paired,
+/// non-revoked, recently-seen peer has of that author's journal. Returns
+/// None only when there are no paired peers at all (nothing to compact
+/// against); peers that exist but went silent are excluded and simply catch
+/// up via snapshot — that is what makes trimming safe (spec 7.2).
+pub(crate) fn peer_progress_watermark(
+    conn: &Connection,
+    author: &[u8],
+    seen_after: i64,
+) -> Result<Option<u64>> {
+    let paired: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM peers WHERE paired = 1 AND revoked = 0",
+        [],
+        |r| r.get(0),
+    )?;
+    if paired == 0 {
+        return Ok(None);
+    }
+    let min: Option<i64> = conn.query_row(
+        "SELECT MIN(pp.last_seq) FROM peer_progress pp
+         JOIN peers p ON p.device_id = pp.peer
+         WHERE pp.author = ?1 AND p.paired = 1 AND p.revoked = 0
+           AND p.last_seen IS NOT NULL AND p.last_seen >= ?2",
+        params![author, seen_after],
+        |r| r.get(0),
+    )?;
+    Ok(Some(min.map(|v| v as u64).unwrap_or(u64::MAX)))
 }
 
 pub(crate) fn upsert_peer_hello(

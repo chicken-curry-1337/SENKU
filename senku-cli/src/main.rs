@@ -24,6 +24,16 @@ enum Command {
         /// disable mDNS announcement/browsing (manual connect only)
         #[arg(long)]
         no_mdns: bool,
+        /// depot mode (spec 11, M4): always-online peer with the HTTP bridge
+        /// enabled on --bridge (default 0.0.0.0:8791)
+        #[arg(long)]
+        depot: bool,
+        /// serve the HTTP bridge (TLS + Bearer) on this address
+        #[arg(long)]
+        bridge: Option<String>,
+        /// keep reconnecting to a depot at this address (async catch-up)
+        #[arg(long)]
+        depot_addr: Option<String>,
     },
     /// Write a document locally (value is JSON; plain strings are accepted)
     Put {
@@ -115,7 +125,18 @@ enum Command {
         name: String,
         #[arg(long)]
         no_mdns: bool,
+        /// keep reconnecting to a depot at this address (async catch-up)
+        #[arg(long)]
+        depot_addr: Option<String>,
+        /// serve the HTTP bridge (TLS + Bearer) on this address
+        #[arg(long)]
+        bridge: Option<String>,
     },
+    /// Trim the journal up to the watermark of all recently seen peers
+    /// (spec 11, M4). Safe: anyone below the watermark catches up via snapshot.
+    Compact { #[arg(long)] db: PathBuf },
+    /// Print bridge connection material: token and TLS fingerprint
+    BridgeInfo { #[arg(long)] db: PathBuf },
 }
 
 fn open_local(db: &PathBuf) -> Result<Engine> {
@@ -125,18 +146,44 @@ fn open_local(db: &PathBuf) -> Result<Engine> {
 #[tokio::main]
 async fn main() -> Result<()> {
     match Cli::parse().command {
-        Command::Serve { db, addr, name, no_mdns } => {
+        Command::Serve { db, addr, name, no_mdns, depot, bridge, depot_addr } => {
             let addr = addr
                 .parse::<std::net::SocketAddr>()
                 .context("invalid --addr, expected ip:port")?;
+            let bridge_addr = match &bridge {
+                Some(b) => Some(b.parse::<std::net::SocketAddr>().context("invalid --bridge")?),
+                None if depot => Some("0.0.0.0:8791".parse().unwrap()),
+                None => None,
+            };
+            let depot_target = depot_addr
+                .as_deref()
+                .map(|d| d.parse::<std::net::SocketAddr>().context("invalid --depot-addr"))
+                .transpose()?;
             let engine = Engine::open(
                 &db,
-                Config { device_name: name, listen: Some(addr), discover: !no_mdns },
+                Config {
+                    device_name: name,
+                    listen: Some(addr),
+                    discover: !no_mdns,
+                    depot: depot_target,
+                    bridge: bridge_addr,
+                },
             )
             .context("open engine")?;
             let bound = engine.local_addr().context("listener missing")?;
             println!("listening on {bound}");
             println!("device {}", engine.device_id_hex());
+            if let Some(b) = bridge_addr {
+                let info = engine.bridge_info().context("bridge material")?;
+                println!("bridge https://{b} (tls fp {})", info.tls_fingerprint);
+                println!("bridge token {}", info.token);
+            }
+            if depot {
+                println!("depot mode: always-online peer");
+            }
+            if let Some(d) = depot_target {
+                println!("catching up via depot {d}");
+            }
             if no_mdns {
                 println!("mdns disabled; peers can connect manually to this address");
             } else {
@@ -232,13 +279,27 @@ async fn main() -> Result<()> {
             println!("revocation recorded; it spreads to other devices via sync");
             Ok(())
         }
-        Command::Folder { db, dir, addr, name, no_mdns } => {
+        Command::Folder { db, dir, addr, name, no_mdns, depot_addr, bridge } => {
             let addr = addr
                 .parse::<std::net::SocketAddr>()
                 .context("invalid --addr, expected ip:port")?;
+            let depot_target = depot_addr
+                .as_deref()
+                .map(|d| d.parse::<std::net::SocketAddr>().context("invalid --depot-addr"))
+                .transpose()?;
+            let bridge_addr = bridge
+                .as_deref()
+                .map(|b| b.parse::<std::net::SocketAddr>().context("invalid --bridge"))
+                .transpose()?;
             let engine = std::sync::Arc::new(Engine::open(
                 &db,
-                Config { device_name: name, listen: Some(addr), discover: !no_mdns },
+                Config {
+                    device_name: name,
+                    listen: Some(addr),
+                    discover: !no_mdns,
+                    depot: depot_target,
+                    bridge: bridge_addr,
+                },
             )
             .context("open engine")?);
             let bound = engine.local_addr().context("listener missing")?;
@@ -246,6 +307,9 @@ async fn main() -> Result<()> {
             println!("listening on {bound}");
             println!("device {}", engine.device_id_hex());
             let _folder = senku::FolderSync::start(engine, &dir).context("start folder sync")?;
+            if let Some(d) = depot_target {
+                println!("catching up via depot {d}");
+            }
             if no_mdns {
                 println!("mdns disabled; peers can connect manually to this address");
             } else {
@@ -253,6 +317,21 @@ async fn main() -> Result<()> {
             }
             tokio::signal::ctrl_c().await.context("wait for ctrl-c")?;
             std::process::exit(0);
+        }
+        Command::Compact { db } => {
+            let engine = open_local(&db)?;
+            let stats = engine.compact().context("compact")?;
+            println!("{}", serde_json::to_string_pretty(&stats)?);
+            Ok(())
+        }
+        Command::BridgeInfo { db } => {
+            let engine = open_local(&db)?;
+            let info = engine.bridge_info().context("bridge material")?;
+            println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                "token": info.token,
+                "tls_fingerprint": info.tls_fingerprint,
+            }))?);
+            Ok(())
         }
     }
 }
