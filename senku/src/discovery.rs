@@ -108,6 +108,11 @@ fn handle_resolved(inner: &Arc<Inner>, info: mdns_sd::ResolvedService, attempts:
     if !paired || revoked || inner.has_live_link(&device_hex) {
         return;
     }
+    // dial only from the smaller device_id: two peers pairing and resolving
+    // simultaneously must not open two sessions that tear each other down
+    if !inner.should_dial(&device_hex) {
+        return;
+    }
     let last = attempts.get(&device_hex).copied().unwrap_or_else(|| Instant::now() - 2 * SYNC_BACKOFF);
     if last.elapsed() < SYNC_BACKOFF {
         return;

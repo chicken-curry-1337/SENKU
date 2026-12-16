@@ -184,3 +184,45 @@ async fn mdns_discovery_autoconnects_paired_peers() {
     let change = next_change(&mut rx_a, "edit must flow over the discovered link").await;
     assert_eq!(change.doc_id, "via-mdns.md");
 }
+
+/// Regression (found by the M5 demo): both apps run and discover each other
+/// before the user pairs them. Resolved events do not re-fire for running
+/// instances, so `add_peer` itself must connect using the mDNS cache.
+#[tokio::test]
+async fn pairing_after_discovery_connects() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let a = open(&dir_a, "alpha", true, true).unwrap();
+    let b = open(&dir_b, "beta", true, true).unwrap();
+    let mut rx_b = subscribe(&b);
+
+    // phase 1: mDNS resolves both directions, nobody is paired yet
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let seen = a.status().unwrap().discovered.iter().any(|d| {
+            d.device_id.as_deref() == Some(&b.device_id_hex())
+        });
+        if seen {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a never discovered b; discovered: {:?}",
+            a.status().unwrap().discovered
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    // phase 2: mutual pairing, like showing each other's QR codes (spec 8);
+    // resolved events do not re-fire, so the pairing itself must connect
+    b.add_peer(&a.pair_qr().unwrap()).unwrap();
+    a.add_peer(&b.pair_qr().unwrap()).unwrap();
+
+    a.put("notes", "late-pair.md", json!({"n": 1})).unwrap();
+    let change = next_change(&mut rx_b, "edit must reach the late-paired peer").await;
+    assert_eq!(change.doc_id, "late-pair.md");
+    assert_eq!(
+        b.get("notes", "late-pair.md").unwrap(),
+        Some(json!({"n": 1}))
+    );
+}

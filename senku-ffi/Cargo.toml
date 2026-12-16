@@ -1,0 +1,19 @@
+[package]
+name = "senku-ffi"
+version = "0.1.0"
+edition = "2021"
+description = "Language bindings (Swift/Kotlin/Python) for the senku sync engine"
+
+[lib]
+crate-type = ["cdylib", "staticlib", "lib"]
+name = "senku_ffi"
+
+[dependencies]
+senku = { path = "../senku" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
+uniffi = "0.33"
+thiserror = "2"
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

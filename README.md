@@ -140,10 +140,42 @@ let stats = engine.sync_once("192.168.1.20:7001").await?;
 
 Writes are local and instant; the network never blocks the caller.
 
+## Embedding from other languages (M5)
+
+The `senku-ffi` crate wraps the engine in a small facade — its own tokio
+runtime, a `NotesEngine` object, and a callback interface for live updates —
+and exposes it through uniffi 0.33. Generated bindings for Swift, Python and
+Kotlin live in `bindings/`.
+
+```
+# Swift: terminal notes demo, run it on two machines (or two terminals)
+sh demo/build-swift.sh
+./target/demo/notes-demo /tmp/notes-a.db alice
+./target/demo/notes-demo /tmp/notes-b.db bob
+# `pair` on both, `add` each code on the other — they connect over mDNS
+# and every edit merges live (see ⟳ lines)
+
+# Python: self-checking two-engine scenario over a real TCP session
+cargo build -p senku-ffi
+python3 demo/python/notes.py
+
+# regenerate bindings after changing the facade
+uniffi-bindgen generate --library target/debug/libsenku_ffi.dylib \
+    --language swift -o bindings/swift      # also: python, kotlin
+```
+
+JavaScript/WASM bindings are deliberately not shipped: the core relies on
+TCP sockets, SQLite and mDNS, none of which exist under wasm32, and browser
+P2P is a non-goal (spec 2). JS clients sync through the HTTPS bridge
+(`serve --bridge`).
+
 ## Repository layout
 
 ```
-senku/          core library (db, oplog, LWW merge, protocol, engine API)
-senku-cli/      CLI binary: serve / put / get / delete / sync / status
+senku/          core library (db, oplog, LWW/CRDT merge, protocol, engine API)
+senku-cli/      CLI binary: serve / folder / pair / sync / status / …
+senku-ffi/      embedding facade (uniffi): NotesEngine + live callbacks
+bindings/       generated Swift / Python / Kotlin bindings
+demo/           notes demo: Swift terminal app + Python scenario
 docs/           specification (source of truth for milestones)
 ```

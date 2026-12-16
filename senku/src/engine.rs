@@ -138,6 +138,9 @@ pub(crate) struct Inner {
     links: Mutex<BTreeMap<String, tokio::task::JoinHandle<()>>>,
     /// services seen via mDNS, keyed by instance name
     pub(crate) discovered: Mutex<BTreeMap<String, DiscoveredPeer>>,
+    /// runtime handle captured at open, used to spawn the post-pairing
+    /// auto-connect from non-async call sites (bridge handlers, FFI)
+    rt: Option<tokio::runtime::Handle>,
     shutdown: AtomicBool,
 }
 
@@ -159,6 +162,7 @@ impl Engine {
         bootstrap_counters(&db, &device_id)?;
 
         let (outbound, _) = broadcast::channel(1024);
+        let rt = tokio::runtime::Handle::try_current().ok();
         let inner = Arc::new(Inner {
             db,
             device_id,
@@ -169,6 +173,7 @@ impl Engine {
             outbound,
             links: Mutex::new(BTreeMap::new()),
             discovered: Mutex::new(BTreeMap::new()),
+            rt,
             shutdown: AtomicBool::new(false),
         });
 
@@ -224,6 +229,17 @@ impl Engine {
             return Ok(());
         }
         self.inner.local_op(collection, doc_id, OpKind::CrdtUpdate, update)
+    }
+
+    /// Ids of all live documents in a collection, sorted.
+    pub fn list_docs(&self, collection: &str) -> Result<Vec<String>> {
+        self.inner.db.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT doc_id FROM docs WHERE collection = ?1 AND deleted = 0 ORDER BY doc_id",
+            )?;
+            let rows = stmt.query_map([collection], |r| r.get::<_, String>(0))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+        })
     }
 
     /// Current text of a CRDT document; None when absent or deleted.
@@ -606,14 +622,41 @@ impl Inner {
     }
 
     /// Pairing enrollment usable from the bridge (no Engine handle needed).
-    pub(crate) fn add_peer_inner(&self, qr_payload: &str) -> Result<()> {
+    pub(crate) fn add_peer_inner(self: &Arc<Self>, qr_payload: &str) -> Result<()> {
         let p = identity::parse_pairing(qr_payload)?;
         let pubkey = hex::decode(&p.pubkey)
             .map_err(|_| Error::InvalidOp("bad pubkey hex".into()))?;
         let device_id = identity::device_id_of(&pubkey);
         self.db
             .with_tx(|c| oplog::add_paired_peer(c, &device_id, &pubkey, &p.name))?;
+        self.connect_if_discovered(&hex::encode(&device_id));
         Ok(())
+    }
+
+    /// Pairing usually happens after mDNS already resolved the peer, and
+    /// resolved events do not re-fire for running instances — kick the live
+    /// connection here if we know where the peer is (spec 8.2).
+    fn connect_if_discovered(self: &Arc<Self>, device_hex: &str) {
+        if !self.should_dial(device_hex) || self.has_live_link(device_hex) {
+            return;
+        }
+        let Some(addr) = self
+            .discovered
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .find(|d| d.device_id.as_deref() == Some(device_hex))
+            .and_then(|d| d.addr.parse::<std::net::SocketAddr>().ok())
+        else {
+            return;
+        };
+        let Some(rt) = &self.rt else { return };
+        let inner = self.clone();
+        rt.spawn(async move {
+            if let Err(e) = inner.connect(addr).await {
+                eprintln!("[senku] connect after pair to {addr} failed: {e}");
+            }
+        });
     }
 
     /// Status as JSON for the bridge.
@@ -676,6 +719,14 @@ impl Inner {
         if let Some(task) = links.remove(device_hex) {
             task.abort();
         }
+    }
+
+    /// Deterministic dialer for automatic connections: the side with the
+    /// smaller device_id dials, the other side listens. Without this, two
+    /// peers that pair simultaneously open two sessions and each side's
+    /// newer registration tears down the other session's local end.
+    pub(crate) fn should_dial(&self, peer_hex: &str) -> bool {
+        hex::encode(&self.device_id).as_str() < peer_hex
     }
 
     pub(crate) fn note_discovered(&self, peer: DiscoveredPeer) {
