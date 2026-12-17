@@ -180,6 +180,14 @@ loops. Desktop loads the native module; mobile (no Node, no sockets) runs a
 pure-TS engine — yjs for the same CRDT format, ed25519 signing in JS —
 over the HTTPS bridge the desktop plugin serves.
 
+Phones pair by scanning a QR («senku: Pair phone via QR»): the camera
+opens an `obsidian://` deep link that fills the settings and pairs in one
+step. Android rejects the bridge's self-signed TLS certificate in
+`requestUrl`, so the bridge also serves plain HTTP on the LAN (default port
+8792, configurable/disable-able in settings): same Bearer token, operations
+stay end-to-end signed — only transport encryption is traded away, which is
+fine on a home network and the reason the port is documented as LAN-only.
+
 Enabling the plugin on an existing vault is safe: at boot the plugin
 reconciles both sides — a fresh engine imports the whole vault, a fresh
 second device materializes the engine's documents, and files added while

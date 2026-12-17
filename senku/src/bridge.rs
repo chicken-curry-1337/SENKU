@@ -65,26 +65,28 @@ pub(crate) fn bridge_material(inner: &Inner) -> Result<BridgeInfo> {
     })
 }
 
+/// Bind the requested address, falling back to an ephemeral port when it
+/// is taken (two vaults with the plugin in one Obsidian, a stale process):
+/// a busy port must not kill the engine — bridgeInfo/QR show the real one.
+fn bind_with_fallback(addr: SocketAddr) -> Result<std::net::TcpListener> {
+    match std::net::TcpListener::bind(addr) {
+        Ok(l) => Ok(l),
+        Err(e) => {
+            eprintln!("[senku] bridge bind {addr} failed ({e}); using an ephemeral port");
+            std::net::TcpListener::bind(("0.0.0.0", 0))
+                .map_err(|e2| Error::Protocol(format!("bridge bind fallback: {e2}")))
+        }
+    }
+}
+
 pub(crate) fn spawn(inner: Arc<Inner>, addr: SocketAddr) -> Result<SocketAddr> {
     let info = bridge_material(&inner)?;
     let token = info.token.clone();
-
-    let app = Router::new()
-        .route("/status", get(status))
-        .route("/pull", post(pull))
-        .route("/push", post(push))
-        .route("/pair", post(pair))
-        .route("/snapshot", get(snapshot))
-        .layer(axum::middleware::from_fn(move |req, next| {
-            let token = token.clone();
-            async move { auth(req, next, &token).await }
-        }))
-        .with_state(inner);
+    let app = router(inner, token);
 
     // bind synchronously so the real (possibly ephemeral) port is known
     // without blocking on the runtime
-    let listener = std::net::TcpListener::bind(addr)
-        .map_err(|e| Error::Protocol(format!("bridge bind {addr}: {e}")))?;
+    let listener = bind_with_fallback(addr)?;
     let bound = listener
         .local_addr()
         .map_err(|e| Error::Protocol(format!("bridge local_addr: {e}")))?;
@@ -114,6 +116,51 @@ pub(crate) fn spawn(inner: Arc<Inner>, addr: SocketAddr) -> Result<SocketAddr> {
         }
     });
     Ok(bound)
+}
+
+/// Plain-HTTP listener for LAN clients that cannot accept the self-signed
+/// TLS certificate (Obsidian mobile's requestUrl on Android rejects it,
+/// even for CAs installed into the system store). Same routes, same Bearer
+/// token; phone ops stay end-to-end signed (ed25519), so integrity and
+/// authenticity hold — only transport encryption is given up, which is why
+/// this listener is meant for the home LAN.
+pub(crate) fn spawn_plain(inner: Arc<Inner>, addr: SocketAddr) -> Result<SocketAddr> {
+    let info = bridge_material(&inner)?;
+    let app = router(inner, info.token);
+
+    let listener = bind_with_fallback(addr)?;
+    let bound = listener
+        .local_addr()
+        .map_err(|e| Error::Protocol(format!("bridge local_addr: {e}")))?;
+
+    tokio::spawn(async move {
+        let server = match axum_server::from_tcp(listener) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("[senku] plain bridge listener failed: {e}");
+                return;
+            }
+        };
+        if let Err(e) = server.serve(app.into_make_service()).await {
+            eprintln!("[senku] plain bridge stopped: {e}");
+        }
+    });
+    Ok(bound)
+}
+
+/// Routes + Bearer auth shared by the TLS and plain-HTTP listeners.
+fn router(inner: Arc<Inner>, token: String) -> Router {
+    Router::new()
+        .route("/status", get(status))
+        .route("/pull", post(pull))
+        .route("/push", post(push))
+        .route("/pair", post(pair))
+        .route("/snapshot", get(snapshot))
+        .layer(axum::middleware::from_fn(move |req, next| {
+            let token = token.clone();
+            async move { auth(req, next, &token).await }
+        }))
+        .with_state(inner)
 }
 
 async fn auth(

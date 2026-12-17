@@ -14,22 +14,27 @@ const { NotesNode } = await import("../native/index.js");
 const { MobileEngine } = await import("../src/mobile-engine.ts");
 const { BridgeClient } = await import("../src/bridge.ts");
 
-const PORT = 8795;
 const tmp = "/tmp/senku-mobile";
 rmSync(tmp, { recursive: true, force: true });
 mkdirSync(tmp, { recursive: true });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---- desktop: Rust engine with a bridge, one existing note ----
-const desktop = NotesNode.openWithBridge(`${tmp}/desktop.db`, "desktop", false, PORT);
+// TLS listener + the plain-HTTP one for phones (Android's requestUrl
+// rejects the self-signed cert — the phone talks over http, same token)
+const PORT = 8795;
+const HTTP_PORT = 8796;
+const desktop = NotesNode.openWithBridge(`${tmp}/desktop.db`, "desktop", false, PORT, HTTP_PORT);
 const bi = desktop.bridgeInfo();
 assert.ok(bi, "bridge info available");
-console.log(`desktop ${desktop.deviceId.slice(0, 8)}… bridge ${bi.addr} fp=${bi.tlsFingerprint.slice(0, 12)}…`);
+assert.ok(bi.httpAddr, "plain-http listener advertised");
+assert.equal(bi.httpAddr.split(":").pop(), String(HTTP_PORT));
+console.log(`desktop ${desktop.deviceId.slice(0, 8)}… bridge ${bi.addr} + http ${bi.httpAddr} fp=${bi.tlsFingerprint.slice(0, 12)}…`);
 desktop.putText("notes/project.md", "# project\n- buy oat milk\n");
 desktop.putText("notes/ideas.md", "shower thoughts\n");
 
-// ---- phone: mobile engine over the bridge ----
-const bridge = new BridgeClient(`https://${bi.addr}`, bi.token);
+// ---- phone: mobile engine over the plain-HTTP bridge ----
+const bridge = new BridgeClient(`http://${bi.httpAddr}`, bi.token);
 const journalFile = `${tmp}/phone-journal.json`;
 const store = {
   load: () => (existsSync(journalFile) ? JSON.parse(readFileSync(journalFile, "utf8")) : { seq: 0, lamport: 0, have: {}, peers: {}, pending: [] }),

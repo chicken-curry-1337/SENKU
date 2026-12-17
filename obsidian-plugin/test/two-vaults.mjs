@@ -10,6 +10,16 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from "node
 import { NotesNode } from "../native/index.js";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/// live-link delivery is asynchronous — fixed sleeps flake under load, so
+/// network-dependent assertions wait for their condition instead
+const until = async (cond, ms = 5000, step = 100) => {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    if (await cond()) return true;
+    await sleep(step);
+  }
+  return await cond();
+};
 
 // ---- minimal fs-backed vault implementing VaultLike (vault-sync.ts) ----
 class FsVault {
@@ -100,7 +110,7 @@ const syncB = new VaultSync(vaultB, b);
 
 // first-run flows: A imports its vault, B is empty and adopts the engine's view
 await syncA.importVault();
-await sleep(1500); // let the live link deliver A's ops to B
+await until(async () => b.listDocs().includes("scratch/todo.md"));
 await syncB.applyEngineToVault();
 
 assert.equal(await vaultB.read({ path: "notes/project.md" }), "# project\n- buy oat milk\n");
@@ -118,7 +128,11 @@ await syncA.onFileEvent("modify", { path: "notes/project.md" }, aText);
 await vaultB.modify({ path: "notes/project.md" }, bText);
 await syncB.onFileEvent("modify", { path: "notes/project.md" }, bText);
 
-await sleep(1500); // live merge both ways
+await until(async () => {
+  const a = await vaultA.read({ path: "notes/project.md" });
+  const b = await vaultB.read({ path: "notes/project.md" });
+  return a.includes("- call dentist") && b.includes("- charge camera") && a === b;
+}, 8000); // live merge both ways
 
 const mergedA = await vaultA.read({ path: "notes/project.md" });
 const mergedB = await vaultB.read({ path: "notes/project.md" });
@@ -132,14 +146,14 @@ console.log("PASS character-level offline merge, both edits survived, no conflic
 // ---- delete propagates ----
 await vaultA.delete({ path: "scratch/todo.md" });
 await syncA.onDelete({ path: "scratch/todo.md" });
-await sleep(1200);
+await until(async () => !(await vaultB.exists("scratch/todo.md")));
 assert.ok(!(await vaultB.exists("scratch/todo.md")), "delete did not propagate");
 console.log("PASS delete propagation");
 
 // ---- rename = delete + create on the engine ----
 await vaultA.rename({ path: "notes/project.md" }, "notes/senku.md");
 await syncA.onRename({ path: "notes/senku.md" }, "notes/project.md");
-await sleep(1200);
+await until(async () => (await vaultB.exists("notes/senku.md")) && !(await vaultB.exists("notes/project.md")));
 assert.ok(await vaultB.exists("notes/senku.md"), "rename target missing on B");
 assert.ok(!(await vaultB.exists("notes/project.md")), "rename source still on B");
 console.log("PASS rename propagation");
@@ -155,7 +169,7 @@ a.addPeer(d.pairQr());
 d.addPeer(a.pairQr());
 const syncD = new VaultSync(vaultD, d); // no reconcile: the file stays unseen
 a.putText("notes/legacy.md", "desktop version\n");
-await sleep(1500); // A's ops reach D, D's counter-op travels back
+await until(async () => a.getText("notes/legacy.md") === "local draft\n", 8000); // A's ops reach D, D's counter-op travels back
 assert.equal(await vaultD.read({ path: "notes/legacy.md" }), "local draft\n", "remote version clobbered the unpushed local file");
 assert.equal(a.getText("notes/legacy.md"), "local draft\n", "unpushed local version did not propagate back");
 console.log("PASS unpushed local file survived the remote update and propagated");
@@ -173,7 +187,7 @@ const syncC = new VaultSync(vaultC, c);
 await syncC.reconcile();
 assert.ok(c.listDocs().includes("journal/2026-12-17.md"), "reconcile did not import the ready vault");
 assert.ok(!c.listDocs().includes(".obsidian/app.json"), "reconcile synced .obsidian");
-await sleep(1500);
+await until(async () => vaultA.exists("journal/2026-12-17.md"));
 assert.ok(await vaultA.exists("journal/2026-12-17.md"), "reconcile-imported note did not reach A");
 console.log("PASS boot reconcile imported a ready vault and propagated it");
 
@@ -183,7 +197,7 @@ const e = NotesNode.open(`${tmp}/e.db`, "laptop-e", true);
 a.addPeer(e.pairQr());
 e.addPeer(a.pairQr());
 const syncE = new VaultSync(vaultE, e);
-await sleep(1500); // receive the network's docs first
+await until(async () => e.listDocs().includes("notes/senku.md")); // receive the network's docs first
 await syncE.reconcile();
 assert.ok(await vaultE.exists("notes/senku.md"), "reconcile did not materialize engine docs on a fresh device");
 console.log("PASS boot reconcile materialized engine docs on a fresh second device");

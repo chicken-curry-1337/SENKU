@@ -4,7 +4,7 @@
 // spec 10.4 stage B. Pairing via QR, a status bar indicator, and a
 // conflicts view for structural cases only.
 
-import { App, Modal, Notice, Plugin, PluginSettingTab, Setting, TFile, requestUrl } from "obsidian";
+import { App, Modal, Notice, Platform, Plugin, PluginSettingTab, Setting, TFile, requestUrl } from "obsidian";
 import { VaultSync, isSynced, type EngineLike } from "./vault-sync";
 import { BridgeClient } from "./bridge";
 import { MobileEngine, type Journal, type VaultAdapter } from "./mobile-engine";
@@ -14,6 +14,9 @@ interface SenkuSettings {
   bridgeUrl: string;
   bridgeToken: string;
   bridgePort: number;
+  /// plain-HTTP bridge listener for phones that reject the self-signed TLS
+  /// cert (Android): same Bearer token, ops stay end-to-end signed
+  bridgeHttpPort: number;
 }
 
 const DEFAULT_SETTINGS: SenkuSettings = {
@@ -21,6 +24,7 @@ const DEFAULT_SETTINGS: SenkuSettings = {
   bridgeUrl: "",
   bridgeToken: "",
   bridgePort: 8791,
+  bridgeHttpPort: 8792,
 };
 
 export default class SenkuPlugin extends Plugin {
@@ -31,6 +35,9 @@ export default class SenkuPlugin extends Plugin {
   private mobile: MobileEngine | null = null;
   private mobileTimer: number | null = null;
   private mobileBootstrapped = false;
+  /// why the desktop engine failed to start (shown by bridge info instead
+  /// of a generic "not running" — the startup Notice fades in seconds)
+  private engineError: string | null = null;
   private statusBar: HTMLElement | null = null;
 
   async onload() {
@@ -44,22 +51,50 @@ export default class SenkuPlugin extends Plugin {
     this.statusBar.setText("senku: off");
 
     // desktop (Electron): load the native module shipped with the plugin.
-    // Relative require lands next to main.js regardless of how Obsidian
-    // anchors manifest.dir; kept dynamic so the bundler leaves it runtime.
-    const isDesktop = (this.app as any).isMobile === undefined;
+    // Platform.isMobile is the official check: current desktop builds set
+    // app.isMobile = false (not undefined), so the old `=== undefined`
+    // test read desktop as mobile and never started the engine there. The
+    // app.isMobile fallback keeps pre-1.4 mobile builds on the mobile path.
+    const isMobile =
+      (typeof Platform !== "undefined" && Platform.isMobile) || (this.app as any).isMobile === true;
+    const isDesktop = !isMobile;
     if (isDesktop) {
       try {
-        const native = require("./" + "native") as { NotesNode: any };
-        // DB next to the plugin files: vault-absolute when the adapter
-        // exposes its base path, else best-effort relative
-        const base = (this.app.vault.adapter as any).getBasePath?.() as string | undefined;
+        // Obsidian evaluates main.js with a require that does NOT anchor
+        // relative paths to the plugin folder — resolve the native module
+        // by its absolute vault path (adapter.basePath on older builds).
+        // Kept dynamic so the bundler leaves it to runtime.
+        const adapter = this.app.vault.adapter as any;
+        const base = (adapter.getBasePath?.() ?? adapter.basePath) as string | undefined;
         const dir = this.manifest.dir ?? "";
-        const dbPath = base ? `${base}/${dir}/senku.db` : "senku.db";
+        const pluginDir = base ? `${base}/${dir}` : "";
+        const nativePath = pluginDir ? `${pluginDir}/native` : "./" + "native";
+        const native = require(nativePath) as { NotesNode: any };
+        // DB next to the plugin files, same absolute anchor
+        const dbPath = pluginDir ? `${pluginDir}/senku.db` : "senku.db";
         const engine =
           this.settings.bridgePort > 0
-            ? native.NotesNode.openWithBridge(dbPath, this.settings.deviceName, true, this.settings.bridgePort)
+            ? native.NotesNode.openWithBridge(
+                dbPath,
+                this.settings.deviceName,
+                true,
+                this.settings.bridgePort,
+                this.settings.bridgeHttpPort > 0 ? this.settings.bridgeHttpPort : 0,
+              )
             : native.NotesNode.open(dbPath, this.settings.deviceName, true);
         this.engine = engine;
+        // a busy configured port (another vault's plugin in the same
+        // Obsidian) must not look like a silent failure — say where the
+        // bridge actually landed
+        const bi0 = (engine as any).bridgeInfo?.();
+        if (bi0 && this.settings.bridgePort > 0) {
+          const realPort = String(bi0.addr).split(":").pop();
+          if (realPort !== String(this.settings.bridgePort)) {
+            new Notice(
+              `senku: bridge port ${this.settings.bridgePort} busy — bridge moved to port ${realPort}`,
+            );
+          }
+        }
         this.sync = new VaultSync(this.app.vault as any, engine);
         this.registerEvent(
           (this.app.vault as any).on("modify", (file: TFile) => void this.onModify(file)),
@@ -81,7 +116,9 @@ export default class SenkuPlugin extends Plugin {
         });
         this.statusBar.setText("senku: on");
       } catch (err) {
+        this.engineError = String(err);
         new Notice(`senku: native module failed to load: ${err}`);
+        this.statusBar?.setText("senku: err");
       }
     } else if (this.settings.bridgeUrl) {
       // mobile, spec 10.4 stage B: pure-TS CRDT engine over the bridge
@@ -101,6 +138,19 @@ export default class SenkuPlugin extends Plugin {
       name: "Show bridge info",
       callback: () => this.showBridgeInfo(),
     });
+    this.addCommand({
+      id: "pair-phone-qr",
+      name: "Pair phone via QR",
+      callback: () => void this.showPhoneQr(),
+    });
+    this.addCommand({
+      id: "debug-info",
+      name: "Show sync debug info",
+      callback: () => void this.showDebugInfo(),
+    });
+
+    // deep link from the desktop's phone-QR: obsidian://senku-pair?bridge=…&token=…
+    this.registerObsidianProtocolHandler("senku-pair", (params) => this.onPairDeepLink(params as Record<string, string>));
 
     this.addSettingTab(new SenkuSettingTab(this.app, this));
   }
@@ -125,8 +175,23 @@ export default class SenkuPlugin extends Plugin {
       },
       writeFile: async (p, text) => {
         const existing = vault.getAbstractFileByPath(p);
-        if (existing && existing instanceof TFile) await vault.modify(existing, text);
-        else await vault.create(p, text);
+        if (existing && existing instanceof TFile) {
+          await vault.modify(existing, text);
+          return;
+        }
+        // mobile vault.create does not reliably create missing parent
+        // folders (desktop does) — make them level by level, swallowing
+        // the "already exists" race, before creating the file itself
+        const parts = p.split("/");
+        parts.pop();
+        let cur = "";
+        for (const part of parts) {
+          cur = cur ? `${cur}/${part}` : part;
+          if (!vault.getAbstractFileByPath(cur)) {
+            await vault.createFolder(cur).catch(() => {});
+          }
+        }
+        await vault.create(p, text);
       },
       deleteFile: async (p) => {
         const existing = vault.getAbstractFileByPath(p);
@@ -204,8 +269,11 @@ export default class SenkuPlugin extends Plugin {
   }
 
   private async onMobileEdit(file: TFile) {
-    if (!this.mobile || !isSynced(file.path) || this.mobile.isApplying(file.path)) return;
+    if (!this.mobile || !isSynced(file.path)) return;
     const text = await this.app.vault.read(file);
+    // our own write-back echoes the engine's text verbatim; anything else
+    // inside the window is a genuine edit and must not be dropped
+    if (this.mobile.isApplying(file.path) && this.mobile.textOf(file.path) === text) return;
     await this.mobile.onLocalEdit(file.path, text);
   }
 
@@ -277,22 +345,220 @@ export default class SenkuPlugin extends Plugin {
 
   private showBridgeInfo(): void {
     if (!this.engine) {
-      new Notice("senku: desktop engine not running");
+      new Notice(
+        this.engineError
+          ? `senku: engine failed to start: ${this.engineError}`
+          : "senku: desktop engine not running",
+      );
       return;
     }
     const raw = (this.engine as any).bridgeInfo?.();
     const modal = new Modal(this.app);
     modal.titleEl.setText("Bridge info");
     if (raw) {
-      modal.contentEl.createEl("p", { text: "Enter this on the phone (settings) — LAN IP works at home:" });
-      const url = `https://<this-machine-ip>:${raw.addr.split(":").pop()}`;
-      modal.contentEl.createEl("pre", { text: `URL:   ${url}\ntoken: ${raw.token}` });
+      const port = raw.addr.split(":").pop();
+      const httpPort = raw.httpAddr ? raw.httpAddr.split(":").pop() : null;
+      const ips = this.lanIps();
+      modal.contentEl.createEl("p", {
+        text: "Phone on the same Wi-Fi — easiest via «senku: Pair phone via QR». Phones should use the http:// URL (Android rejects self-signed TLS); https stays for clients that trust it:",
+      });
+      if (httpPort && ips.length) {
+        for (const ip of ips) {
+          modal.contentEl.createEl("pre", { text: `URL:   http://${ip}:${httpPort}` });
+        }
+      }
+      for (const u of ips.length
+        ? ips.map((ip) => `https://${ip}:${port}`)
+        : [`https://<this-machine-ip>:${port}`]) {
+        modal.contentEl.createEl("pre", { text: `URL:   ${u}` });
+      }
+      modal.contentEl.createEl("pre", { text: `token: ${raw.token}` });
+      const host = this.localHostname();
+      if (host && httpPort) {
+        modal.contentEl.createEl("p", {
+          text: "Router keeps changing the IP? The machine's stable name (iOS, most Androids):",
+        });
+        modal.contentEl.createEl("pre", { text: `URL:   http://${host}:${httpPort}` });
+      }
     } else {
       modal.contentEl.createEl("p", {
         text: "No bridge running. Set a Bridge port > 0 in settings and restart Obsidian.",
       });
     }
     modal.open();
+  }
+
+  /// LAN IPv4 addresses of this machine (desktop only; `os` is required
+  /// lazily so the mobile bundle never touches node builtins).
+  private lanIps(): string[] {
+    try {
+      const os = require("os") as typeof import("os");
+      const out: string[] = [];
+      for (const list of Object.values(os.networkInterfaces())) {
+        for (const i of list ?? []) {
+          const family = String(i.family);
+          if ((family === "IPv4" || family === "4") && !i.internal && !i.address.startsWith("169.254.")) {
+            out.push(i.address);
+          }
+        }
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  /// Best-effort mDNS name (macOS: LocalHostName) — survives IP changes.
+  private localHostname(): string | null {
+    try {
+      const os = require("os") as typeof import("os");
+      const name = os.hostname().replace(/[^a-zA-Z0-9-]/g, "-");
+      return name ? `${name}.local` : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /// QR for the phone: encodes an obsidian:// deep link — the camera opens
+  /// it in Obsidian, the handler below fills the settings and pairs.
+  private async showPhoneQr(): Promise<void> {
+    if (!this.engine) {
+      new Notice("senku: desktop engine not running");
+      return;
+    }
+    const raw = (this.engine as any).bridgeInfo?.();
+    if (!raw) {
+      new Notice("senku: no bridge running. Set a Bridge port > 0 in settings and restart Obsidian.");
+      return;
+    }
+    const ip = this.lanIps()[0];
+    if (!ip) {
+      new Notice("senku: no LAN address found — connect to Wi-Fi / use Show bridge info");
+      return;
+    }
+    // phones first: the plain-HTTP listener (Android rejects the
+    // self-signed cert); fall back to TLS when it is disabled
+    const httpPort = raw.httpAddr ? raw.httpAddr.split(":").pop() : null;
+    const url = httpPort ? `http://${ip}:${httpPort}` : `https://${ip}:${raw.addr.split(":").pop()}`;
+    const link =
+      `obsidian://senku-pair?bridge=${encodeURIComponent(url)}` +
+      `&token=${raw.token}&name=${encodeURIComponent(this.settings.deviceName)}`;
+    const modal = new Modal(this.app);
+    modal.titleEl.setText("Pair a phone");
+    modal.contentEl.createEl("p", {
+      text: "Scan with the phone's camera (same Wi-Fi) — Obsidian opens, fills the settings and pairs:",
+    });
+    try {
+      const QRCode = require("qrcode") as typeof import("qrcode");
+      const svg = await QRCode.toString(link, { type: "svg", margin: 1, width: 260 });
+      const box = modal.contentEl.createDiv();
+      box.style.maxWidth = "280px";
+      box.innerHTML = svg;
+    } catch {
+      modal.contentEl.createEl("pre", { text: link });
+    }
+    modal.contentEl.createEl("p", { text: "Or open this link on the phone:" });
+    modal.contentEl.createEl("pre", { text: link });
+    modal.open();
+  }
+
+  /// Dump the sync state into senku-debug.md at the vault root — the file
+  /// to attach when reporting phone-side issues (state vs disk vs bridge).
+  private async showDebugInfo(): Promise<void> {
+    const lines: string[] = [`# senku debug ${new Date().toISOString()}`];
+    const adapter: any = this.app.vault.adapter;
+    try {
+      const main = await adapter.read(`${this.manifest.dir}/main.js`);
+      lines.push(`main.js: ${main.length} bytes`);
+    } catch {
+      lines.push("main.js: (size unknown)");
+    }
+    lines.push(`deviceName: ${this.settings.deviceName}`);
+    lines.push(`bridgeUrl: ${this.settings.bridgeUrl || "(none)"}`);
+    lines.push(`bridgeHttpPort setting: ${this.settings.bridgeHttpPort}`);
+    if (this.engineError) lines.push(`engineError: ${this.engineError}`);
+    if (this.mobile) {
+      const m = this.mobile as any;
+      const j = m.j;
+      lines.push(
+        `mobile: seq=${j.seq} lamport=${j.lamport} pending=${j.pending.length} bridgeDevice=${(j.bridgeDevice ?? "?").slice(0, 8)}`,
+      );
+      lines.push(`have: ${JSON.stringify(j.have)}`);
+      lines.push(
+        `peers: ${Object.entries(j.peers).map(([id, p]: any[]) => `${id.slice(0, 8)}:${p.name}`).join(", ") || "(none)"}`,
+      );
+      const docs = [...(m.docs as Map<string, unknown>).keys()].sort();
+      lines.push(`docs in memory: ${docs.length}`);
+      for (const p of docs) {
+        const text = this.mobile!.textOf(p);
+        const onDisk = this.app.vault.getAbstractFileByPath(p) !== null;
+        lines.push(`  ${p} — ${text?.length ?? 0} chars, disk: ${onDisk ? "yes" : "NO"}`);
+      }
+      if (this.bridge) {
+        try {
+          const st = await this.bridge.status();
+          lines.push(`bridge status: ok (engine ${String((st.engine as any)?.device_id ?? "?").slice(0, 8)})`);
+        } catch (err) {
+          lines.push(`bridge status: FAILED: ${err}`);
+        }
+      }
+    }
+    if (this.engine) {
+      try {
+        lines.push(`desktop docs: ${this.engine.listDocs().join(", ") || "(none)"}`);
+        lines.push(`desktop status: ${(this.engine.statusJson() ?? "").replace(/\n\s+/g, " ")}`);
+      } catch (err) {
+        lines.push(`desktop engine error: ${err}`);
+      }
+    }
+    const md = lines.join("\n");
+    const existing = this.app.vault.getAbstractFileByPath("senku-debug.md");
+    if (existing && existing instanceof TFile) await this.app.vault.modify(existing, md);
+    else await this.app.vault.create("senku-debug.md", md);
+    new Notice("senku: debug written to senku-debug.md (vault root)");
+  }
+
+  /// The phone side of the QR: save the bridge settings and pair at once.
+  private async onPairDeepLink(params: Record<string, string>): Promise<void> {
+    const dec = (v: string | undefined): string => {
+      if (!v) return "";
+      if (!v.includes("%")) return v;
+      try {
+        return decodeURIComponent(v);
+      } catch {
+        return v;
+      }
+    };
+    const bridge = dec(params.bridge);
+    const token = dec(params.token);
+    const isMobile =
+      (typeof Platform !== "undefined" && Platform.isMobile) || (this.app as any).isMobile === true;
+    if (!isMobile) {
+      new Notice("senku: this link is for the phone — scan it there");
+      return;
+    }
+    if (!/^https?:\/\//.test(bridge) || !/^[0-9a-f]{16,}$/i.test(token)) {
+      new Notice("senku: bad pairing link");
+      return;
+    }
+    this.settings.bridgeUrl = bridge;
+    this.settings.bridgeToken = token;
+    await this.saveSettings();
+    if (!this.mobile) await this.startMobile();
+    if (!this.mobile) {
+      new Notice("senku: mobile engine failed to start");
+      return;
+    }
+    try {
+      const desktopId = await this.mobile.pair(
+        this.mobile.pairingPayload(this.settings.deviceName || "phone"),
+        this.settings.deviceName || "phone",
+      );
+      const name = dec(params.name);
+      new Notice(`senku: paired with ${name || desktopId.slice(0, 8) + "…"}`);
+    } catch (err) {
+      new Notice(`senku: pairing failed: ${err}`);
+    }
   }
 
   onunload() {
@@ -400,8 +666,21 @@ class SenkuSettingTab extends PluginSettingTab {
           }),
       );
     new Setting(containerEl)
+      .setName("Bridge HTTP port (desktop)")
+      .setDesc(
+        "Plain-HTTP listener for phones (Android rejects the self-signed TLS cert). Same token, ops stay end-to-end signed; traffic is unencrypted on the LAN — home Wi-Fi only. 0 disables. Restart Obsidian after changing.",
+      )
+      .addText((text) =>
+        text
+          .setValue(String(this.plugin.settings.bridgeHttpPort))
+          .onChange(async (v) => {
+            this.plugin.settings.bridgeHttpPort = Number(v) || 0;
+            await this.plugin.saveSettings();
+          }),
+      );
+    new Setting(containerEl)
       .setName("Bridge URL (mobile)")
-      .setDesc("https://host:8791 of your desktop's bridge — shown by `senku: Show bridge info` there")
+      .setDesc("http(s)://host:port of your desktop's bridge — shown by `senku: Show bridge info` there")
       .addText((text) =>
         text.setValue(this.plugin.settings.bridgeUrl).onChange(async (v) => {
           this.plugin.settings.bridgeUrl = v;

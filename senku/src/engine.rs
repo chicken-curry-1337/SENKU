@@ -31,6 +31,10 @@ pub struct Config {
     pub depot: Option<SocketAddr>,
     /// Serve the HTTP bridge (TLS, Bearer) on this address (spec 9.2, M4).
     pub bridge: Option<SocketAddr>,
+    /// Plain-HTTP bridge listener for LAN clients that cannot accept the
+    /// self-signed TLS certificate (Android). Same routes and Bearer auth;
+    /// ops stay end-to-end signed, only transport encryption is dropped.
+    pub bridge_http: Option<SocketAddr>,
 }
 
 impl Default for Config {
@@ -41,6 +45,7 @@ impl Default for Config {
             discover: false,
             depot: None,
             bridge: None,
+            bridge_http: None,
         }
     }
 }
@@ -85,6 +90,9 @@ pub struct DiscoveredPeer {
 #[derive(Debug, Clone, Serialize)]
 pub struct BridgeEndpoint {
     pub addr: String,
+    /// plain-HTTP listener (LAN-only mode for phones that reject the
+    /// self-signed cert), when configured
+    pub http_addr: Option<String>,
     pub token: String,
     pub tls_fingerprint: String,
 }
@@ -160,6 +168,7 @@ pub struct Engine {
     depot_task: Option<tokio::task::JoinHandle<()>>,
     local_addr: Option<SocketAddr>,
     bridge_addr: Option<SocketAddr>,
+    bridge_http_addr: Option<SocketAddr>,
 }
 
 /// Opening with `config.listen` set requires an active tokio runtime: the
@@ -210,7 +219,19 @@ impl Engine {
             Some(addr) => Some(crate::bridge::spawn(inner.clone(), addr)?),
             None => None,
         };
-        Ok(Engine { inner, listener_task, discovery_task, depot_task, local_addr, bridge_addr })
+        let bridge_http_addr = match config.bridge_http {
+            Some(addr) => Some(crate::bridge::spawn_plain(inner.clone(), addr)?),
+            None => None,
+        };
+        Ok(Engine {
+            inner,
+            listener_task,
+            discovery_task,
+            depot_task,
+            local_addr,
+            bridge_addr,
+            bridge_http_addr,
+        })
     }
 
     pub fn local_addr(&self) -> Option<SocketAddr> {
@@ -348,6 +369,7 @@ impl Engine {
         let info = crate::bridge::bridge_material(&self.inner)?;
         Ok(Some(BridgeEndpoint {
             addr: addr.to_string(),
+            http_addr: self.bridge_http_addr.map(|a| a.to_string()),
             token: info.token,
             tls_fingerprint: info.tls_fingerprint,
         }))

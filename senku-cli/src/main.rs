@@ -31,6 +31,10 @@ enum Command {
         /// serve the HTTP bridge (TLS + Bearer) on this address
         #[arg(long)]
         bridge: Option<String>,
+        /// also serve plain HTTP on this address for LAN clients that
+        /// reject the self-signed cert (Android); same Bearer token
+        #[arg(long)]
+        bridge_http: Option<String>,
         /// keep reconnecting to a depot at this address (async catch-up)
         #[arg(long)]
         depot_addr: Option<String>,
@@ -131,6 +135,9 @@ enum Command {
         /// serve the HTTP bridge (TLS + Bearer) on this address
         #[arg(long)]
         bridge: Option<String>,
+        /// also serve plain HTTP on this address (LAN clients, same token)
+        #[arg(long)]
+        bridge_http: Option<String>,
     },
     /// Trim the journal up to the watermark of all recently seen peers
     /// (spec 11, M4). Safe: anyone below the watermark catches up via snapshot.
@@ -146,7 +153,7 @@ fn open_local(db: &PathBuf) -> Result<Engine> {
 #[tokio::main]
 async fn main() -> Result<()> {
     match Cli::parse().command {
-        Command::Serve { db, addr, name, no_mdns, depot, bridge, depot_addr } => {
+        Command::Serve { db, addr, name, no_mdns, depot, bridge, bridge_http, depot_addr } => {
             let addr = addr
                 .parse::<std::net::SocketAddr>()
                 .context("invalid --addr, expected ip:port")?;
@@ -159,6 +166,10 @@ async fn main() -> Result<()> {
                 .as_deref()
                 .map(|d| d.parse::<std::net::SocketAddr>().context("invalid --depot-addr"))
                 .transpose()?;
+            let bridge_http_addr = bridge_http
+                .as_deref()
+                .map(|b| b.parse::<std::net::SocketAddr>().context("invalid --bridge-http"))
+                .transpose()?;
             let engine = Engine::open(
                 &db,
                 Config {
@@ -167,6 +178,7 @@ async fn main() -> Result<()> {
                     discover: !no_mdns,
                     depot: depot_target,
                     bridge: bridge_addr,
+                    bridge_http: bridge_http_addr,
                 },
             )
             .context("open engine")?;
@@ -176,6 +188,9 @@ async fn main() -> Result<()> {
             if let Some(b) = bridge_addr {
                 let info = engine.bridge_info().context("bridge material")?;
                 println!("bridge https://{b} (tls fp {})", info.tls_fingerprint);
+                if let Some(h) = &engine.bridge_endpoint().context("bridge material")?.and_then(|e| e.http_addr) {
+                    println!("bridge http://{h} (LAN only, no TLS)");
+                }
                 println!("bridge token {}", info.token);
             }
             if depot {
@@ -279,7 +294,7 @@ async fn main() -> Result<()> {
             println!("revocation recorded; it spreads to other devices via sync");
             Ok(())
         }
-        Command::Folder { db, dir, addr, name, no_mdns, depot_addr, bridge } => {
+        Command::Folder { db, dir, addr, name, no_mdns, depot_addr, bridge, bridge_http } => {
             let addr = addr
                 .parse::<std::net::SocketAddr>()
                 .context("invalid --addr, expected ip:port")?;
@@ -291,6 +306,10 @@ async fn main() -> Result<()> {
                 .as_deref()
                 .map(|b| b.parse::<std::net::SocketAddr>().context("invalid --bridge"))
                 .transpose()?;
+            let bridge_http_addr = bridge_http
+                .as_deref()
+                .map(|b| b.parse::<std::net::SocketAddr>().context("invalid --bridge-http"))
+                .transpose()?;
             let engine = std::sync::Arc::new(Engine::open(
                 &db,
                 Config {
@@ -299,6 +318,7 @@ async fn main() -> Result<()> {
                     discover: !no_mdns,
                     depot: depot_target,
                     bridge: bridge_addr,
+                    bridge_http: bridge_http_addr,
                 },
             )
             .context("open engine")?);

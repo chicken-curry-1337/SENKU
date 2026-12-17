@@ -50,6 +50,10 @@ export class VaultSync {
   private engine: EngineLike;
   /// paths we are writing right now, so our own vault events are ignored
   private ownWrites = new Set<string>();
+  /// the exact text we last wrote per path — an event echoing it back is
+  /// ours, while different content inside the guard window is a genuine
+  /// edit that must not be dropped
+  private ownText = new Map<string, string>();
   /// paths whose disk content the engine has already accounted for
   /// (imported, pushed as an edit or materialized from engine state) —
   /// used to spot content the engine never saw before overwriting it
@@ -68,7 +72,7 @@ export class VaultSync {
   /// Push one file event into the engine (spec 10.6, forward flow).
   async onFileEvent(kind: "modify" | "create", file: VaultFile, text: string): Promise<void> {
     if (!isSynced(file.path)) return;
-    if (this.ownWrites.has(file.path)) return;
+    if (this.ownWrites.has(file.path) && this.ownText.get(file.path) === text) return;
     this.engine.putText(file.path, text);
     this.seen.add(file.path);
   }
@@ -100,7 +104,7 @@ export class VaultSync {
   private async pullDoc(docId: string): Promise<void> {
     let text = this.engine.getText(docId);
     if (text === null) {
-      await this.withOwnWrite(docId, async () => {
+      await this.withOwnWrite(docId, null, async () => {
         // deletion: remove if present
         for (const f of this.vault.getMarkdownFiles()) {
           if (f.path === docId) await this.vault.delete(f);
@@ -109,40 +113,58 @@ export class VaultSync {
       this.seen.add(docId);
       return;
     }
-    await this.withOwnWrite(docId, async () => {
-      if (await this.vault.exists(docId)) {
-        for (const f of this.vault.getMarkdownFiles()) {
-          if (f.path === docId) {
-            const current = await this.vault.read(f);
-            if (current === text) return;
-            let next = text;
-            if (!this.seen.has(docId)) {
-              // the disk copy holds content the engine never saw (edited
-              // while we were off, or racing the event that would have
-              // pushed it) — make it a local op so it merges instead of
-              // being clobbered by the remote version
-              this.engine.putText(docId, current);
-              next = this.engine.getText(docId) ?? text;
+    await this.withOwnWrite(
+      docId,
+      text,
+      async () => {
+        if (await this.vault.exists(docId)) {
+          for (const f of this.vault.getMarkdownFiles()) {
+            if (f.path === docId) {
+              const current = await this.vault.read(f);
+              if (current === text) return;
+              let next = text;
+              if (!this.seen.has(docId)) {
+                // the disk copy holds content the engine never saw (edited
+                // while we were off, or racing the event that would have
+                // pushed it) — make it a local op so it merges instead of
+                // being clobbered by the remote version
+                this.engine.putText(docId, current);
+                next = this.engine.getText(docId) ?? text;
+              }
+              if (current !== next) await this.vault.modify(f, next);
+              return;
             }
-            if (current !== next) await this.vault.modify(f, next);
-            return;
           }
+        } else {
+          await this.vault.create(docId, text);
         }
-      } else {
-        await this.vault.create(docId, text);
-      }
-    });
+      },
+      // pullDoc may rewrite `next` above; the echo guard needs the final text
+      () => this.engine.getText(docId),
+    );
     this.seen.add(docId);
   }
 
-  private async withOwnWrite(path: string, body: () => Promise<void>): Promise<void> {
+  private async withOwnWrite(
+    path: string,
+    text: string | null,
+    body: () => Promise<void>,
+    written?: () => string | null,
+  ): Promise<void> {
     this.ownWrites.add(path);
+    if (text === null) this.ownText.delete(path);
+    else this.ownText.set(path, text);
     try {
       await body();
+      const final = written?.();
+      if (final !== undefined && final !== null) this.ownText.set(path, final);
     } finally {
       // give Obsidian a beat to deliver our own vault event before
       // unmarking, then clear
-      setTimeout(() => this.ownWrites.delete(path), 250);
+      setTimeout(() => {
+        this.ownWrites.delete(path);
+        this.ownText.delete(path);
+      }, 250);
     }
   }
 
@@ -162,7 +184,11 @@ export class VaultSync {
     for (const doc of this.engine.listDocs()) {
       if (!(await this.vault.exists(doc))) {
         const text = this.engine.getText(doc);
-        if (text !== null) await this.vault.create(doc, text);
+        if (text !== null) {
+          await this.withOwnWrite(doc, text, async () => {
+            await this.vault.create(doc, text);
+          });
+        }
       }
       this.seen.add(doc);
     }
@@ -183,7 +209,7 @@ export class VaultSync {
       }
       const text = this.engine.getText(doc);
       if (text === null) continue;
-      await this.withOwnWrite(doc, async () => {
+      await this.withOwnWrite(doc, text, async () => {
         await this.vault.create(doc, text);
       });
       this.seen.add(doc);

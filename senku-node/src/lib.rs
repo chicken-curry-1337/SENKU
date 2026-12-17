@@ -44,6 +44,9 @@ fn stats_of(s: SyncStats) -> SyncResult {
 #[napi(object, js_name = "BridgeInfo")]
 pub struct BridgeInfoJs {
     pub addr: String,
+    /// plain-HTTP listener URL host:port (LAN mode for phones that reject
+    /// the self-signed cert), null when disabled
+    pub http_addr: Option<String>,
     pub token: String,
     pub tls_fingerprint: String,
 }
@@ -69,23 +72,29 @@ impl NotesNode {    /// Open (or create) a local database. Instant and fully off
 
     /// Same as `open`, plus an HTTPS bridge on `bridge_port` (spec 9.2,
     /// 10.4): mobile Obsidian (no Node, no sockets) connects to it as an
-    /// HTTP client. Call `bridgeInfo()` for the URL, token and cert
-    /// fingerprint to enter on the phone.
+    /// HTTP client. `http_port` adds a plain-HTTP listener on the LAN for
+    /// phones whose network stack rejects the self-signed certificate
+    /// (Android): same Bearer auth, ops stay end-to-end signed. 0/undefined
+    /// disables it. Call `bridgeInfo()` for the URLs and token.
     #[napi(factory, js_name = "openWithBridge")]
     pub fn open_with_bridge(
         path: String,
         name: String,
         discover: bool,
         bridge_port: u16,
+        http_port: Option<u16>,
     ) -> Result<Self> {
         let runtime = tokio::runtime::Runtime::new()
             .map_err(|err| napi::Error::new(Status::GenericFailure, format!("runtime: {err}")))?;
         let engine = runtime.block_on(async {
             let listen = Some("0.0.0.0:0".parse().expect("valid addr"));
             let bridge = Some(format!("0.0.0.0:{bridge_port}").parse().expect("valid addr"));
+            let bridge_http = http_port
+                .filter(|p| *p > 0)
+                .map(|p| format!("0.0.0.0:{p}").parse().expect("valid addr"));
             Engine::open(
                 &path,
-                Config { device_name: name, listen, discover, bridge, ..Default::default() },
+                Config { device_name: name, listen, discover, bridge, bridge_http, ..Default::default() },
             )
         })
         .map_err(e)?;
@@ -98,6 +107,7 @@ impl NotesNode {    /// Open (or create) a local database. Instant and fully off
         let info = self.engine.bridge_endpoint().map_err(e)?;
         Ok(info.map(|i| BridgeInfoJs {
             addr: i.addr,
+            http_addr: i.http_addr,
             token: i.token,
             tls_fingerprint: i.tls_fingerprint,
         }))

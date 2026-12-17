@@ -274,19 +274,20 @@ export class MobileEngine {
       const doc = this.docFor(op.doc_id);
       Y.applyUpdate(doc, unhex(op.payload as string));
       const text = doc.getText("content").toString();
-      this.noteHave(op);
       await this.writeBack(op.doc_id, text);
+      this.noteHave(op); // only after the effect landed: a failed write
+      // must not mark the op as seen, or it would never be retried
       return true;
     }
     if (op.kind === "doc_delete") {
       this.docs.delete(op.doc_id);
-      this.noteHave(op);
       await this.writeBack(op.doc_id, null);
+      this.noteHave(op);
       return true;
     }
     if (op.kind === "lww_put" && typeof op.payload === "string") {
-      this.noteHave(op);
       await this.writeBack(op.doc_id, op.payload);
+      this.noteHave(op);
       return true;
     }
     if (op.kind === "meta") {
