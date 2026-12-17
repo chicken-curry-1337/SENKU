@@ -169,13 +169,70 @@ TCP sockets, SQLite and mDNS, none of which exist under wasm32, and browser
 P2P is a non-goal (spec 2). JS clients sync through the HTTPS bridge
 (`serve --bridge`).
 
+## Obsidian plugin (M5.2)
+
+The flagship scene (spec 10): `senku-node` builds the engine as a NAPI
+module and `obsidian-plugin/` is a TypeScript plugin on top. `.md` files map
+onto the `files` collection (doc id = vault-relative path, body = CRDT
+text); `.obsidian/` and the engine's own database never sync; network
+changes write back into the vault with an own-write guard against event
+loops. Desktop loads the native module; mobile (no Node, no sockets) runs a
+pure-TS engine — yjs for the same CRDT format, ed25519 signing in JS —
+over the HTTPS bridge the desktop plugin serves.
+
+Enabling the plugin on an existing vault is safe: at boot the plugin
+reconciles both sides — a fresh engine imports the whole vault, a fresh
+second device materializes the engine's documents, and files added while
+the plugin was off get imported. Disk content the engine has never seen is
+never clobbered by a remote version: it is pushed as a local edit first,
+so it survives the merge and propagates. A rebooted phone rebuilds its
+volatile doc state from the bridge's signed snapshot before importing.
+
+### Install (no toolchain on target machines)
+
+Build once, or grab the ready artifacts from `dist/` (universal macOS
+binary — Apple Silicon and Intel):
+
+```
+dist/obsidian-senku-plugin-macos.zip   # unzip into
+                                       # <vault>/.obsidian/plugins/, enable
+dist/senku-cli-macos.zip               # standalone CLI: folder sync, depot
+```
+
+Rebuilding from source:
+
+```
+cd obsidian-plugin
+npm install && npm run build      # native module (napi build) + main.js
+npm test                          # two-vault smoke
+node --experimental-strip-types --no-warnings test/mobile-android.mjs
+sh test/bridge-stage-a.sh         # engines synced via HTTPS bridge only
+```
+
+### Pairing
+
+Desktops: command palette → "senku: Show pairing QR" on one machine,
+"senku: Connect to device…" on the other, then in the opposite direction.
+On a shared Wi-Fi the engines find each other over mDNS; the status bar
+shows sync state. Structural conflicts (delete vs edit) are listed by
+"senku: Show conflicts"; text edits never appear — CRDT merges them.
+
+Android/iOS: on the desktop run "senku: Show bridge info" (URL + token),
+enter them in the phone plugin's settings, then "senku: Pair with bridge".
+The phone keeps its own keypair and CRDT journal inside the plugin folder,
+verifies the desktop's signatures, and its offline edits merge
+character-by-character on reconnect (spec 10.4 stage B, proven by
+`test/mobile-android.mjs`).
+
 ## Repository layout
 
 ```
-senku/          core library (db, oplog, LWW/CRDT merge, protocol, engine API)
-senku-cli/      CLI binary: serve / folder / pair / sync / status / …
-senku-ffi/      embedding facade (uniffi): NotesEngine + live callbacks
-bindings/       generated Swift / Python / Kotlin bindings
-demo/           notes demo: Swift terminal app + Python scenario
-docs/           specification (source of truth for milestones)
+senku/            core library (db, oplog, LWW/CRDT merge, protocol, engine API)
+senku-cli/        CLI binary: serve / folder / pair / sync / status / …
+senku-ffi/        embedding facade (uniffi): NotesEngine + live callbacks
+senku-node/       NAPI module for Node/Electron (Obsidian desktop)
+obsidian-plugin/  TypeScript plugin: vault mapping, QR pairing, conflicts
+bindings/         generated Swift / Python / Kotlin bindings
+demo/             notes demo: Swift terminal app + Python scenario
+docs/             specification (source of truth for milestones)
 ```

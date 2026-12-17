@@ -1,0 +1,9 @@
+{
+  "id": "obsidian-senku",
+  "name": "senku sync",
+  "version": "0.1.0",
+  "minAppVersion": "1.0.0",
+  "description": "Peer-to-peer vault sync: character-level merge, no server, no subscription.",
+  "author": "senku",
+  "isDesktopOnly": false
+}

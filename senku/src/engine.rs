@@ -80,6 +80,15 @@ pub struct DiscoveredPeer {
     pub seen: u64,
 }
 
+/// A running HTTPS bridge endpoint (spec 9.2): what a bridge client needs
+/// to connect — Obsidian mobile in stage A/B (spec 10.4).
+#[derive(Debug, Clone, Serialize)]
+pub struct BridgeEndpoint {
+    pub addr: String,
+    pub token: String,
+    pub tls_fingerprint: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Status {
     pub device_id: String,
@@ -329,6 +338,19 @@ impl Engine {
     /// Local address the HTTP bridge is serving on (if configured).
     pub fn bridge_addr(&self) -> Option<SocketAddr> {
         self.bridge_addr
+    }
+
+    /// Connection info for bridge clients (spec 9.2, 10.4): listen address,
+    /// bearer token and the TLS certificate fingerprint. `None` when no
+    /// bridge is running.
+    pub fn bridge_endpoint(&self) -> Result<Option<BridgeEndpoint>> {
+        let Some(addr) = self.bridge_addr else { return Ok(None) };
+        let info = crate::bridge::bridge_material(&self.inner)?;
+        Ok(Some(BridgeEndpoint {
+            addr: addr.to_string(),
+            token: info.token,
+            tls_fingerprint: info.tls_fingerprint,
+        }))
     }
 
     /// All ops of this device in wire JSON form — the building block for

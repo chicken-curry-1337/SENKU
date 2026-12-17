@@ -4,3 +4,4 @@
 *.db-shm
 .DS_Store
 bindings/python/libsenku_ffi.dylib
+/dist/

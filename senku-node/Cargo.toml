@@ -1,0 +1,17 @@
+[package]
+name = "senku-node"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+senku = { path = "../senku" }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros"] }
+serde_json = "1"
+napi = { version = "2", default-features = false, features = ["napi4"] }
+napi-derive = "2"
+
+[build-dependencies]
+napi-build = "2"

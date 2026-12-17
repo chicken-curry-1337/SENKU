@@ -1,0 +1,27 @@
+{
+  "name": "obsidian-senku",
+  "version": "0.1.0",
+  "description": "Peer-to-peer vault sync for Obsidian on top of the senku engine",
+  "private": true,
+  "napi": {
+    "name": "senku-node"
+  },
+  "scripts": {
+    "build:native": "napi build --platform --cargo-cwd ../senku-node ./native",
+    "build:plugin": "node esbuild.config.mjs",
+    "build": "npm run build:native && npm run build:plugin",
+    "test": "node --experimental-strip-types --no-warnings test/two-vaults.mjs"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "^2.18.4",
+    "@types/node": "^22.20.8",
+    "esbuild": "^0.24.0",
+    "typescript": "^5.6.0"
+  },
+  "dependencies": {
+    "@noble/curves": "^2.5.0",
+    "@noble/hashes": "^2.5.0",
+    "obsidian": "^1.16.0",
+    "yjs": "^13.6.33"
+  }
+}
