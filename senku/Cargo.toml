@@ -2,7 +2,10 @@
 name = "senku"
 version = "0.1.0"
 edition = "2021"
-description = "Embeddable P2P sync engine (M0: SQLite oplog + LWW merge + TCP sync)"
+description = "Embeddable P2P sync engine: local-first SQLite oplog, CRDT (yrs) merge, Noise-encrypted peer sync"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/chicken-curry-1337/SENKU"
+keywords = ["sync", "crdt", "p2p", "offline-first", "sqlite"]
 
 [dependencies]
 rusqlite = { version = "0.32", features = ["bundled"] }

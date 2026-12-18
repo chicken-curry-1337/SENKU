@@ -4,6 +4,10 @@ Embeddable P2P sync engine — "SQLite for synchronization". Each device keeps a
 local SQLite database as the source of truth; peers exchange small oplog
 deltas directly over TCP and merge deterministically. No mandatory server.
 
+The name is a backronym: **S**ync **E**very **N**ode, **K**eep **U**pdated —
+and a nod to Senku Ishigami (Dr. Stone), who rebuilds civilization from
+records, much like snapshot-bootstrap rebuilds a replica from the depot.
+
 Full roadmap and protocol spec: [`docs/senku-spec.md`](docs/senku-spec.md).
 
 **Status: milestone M5.2** — Obsidian plugin (desktop and Android) on top of
