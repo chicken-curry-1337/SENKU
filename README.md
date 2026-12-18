@@ -6,7 +6,8 @@ deltas directly over TCP and merge deterministically. No mandatory server.
 
 Full roadmap and protocol spec: [`docs/senku-spec.md`](docs/senku-spec.md).
 
-**Status: milestone M4** — async catch-up, depot, HTTP bridge, compaction:
+**Status: milestone M5.2** — Obsidian plugin (desktop and Android) on top of
+the finished core; embedding bindings, depot, HTTP bridge, compaction:
 
 - append-only oplog in SQLite (WAL), `schema_version` migrations
 - LWW merge by `(lamport, device_id)`; losing values are parked in the
@@ -47,10 +48,17 @@ Full roadmap and protocol spec: [`docs/senku-spec.md`](docs/senku-spec.md).
   token; `/status /pull /push /pair /snapshot` for clients without sockets
 - **compaction (M4):** `senku-cli compact` trims the journal to the watermark
   of recently seen peers; anyone below it bootstraps via a signed SNAPSHOT
+- **embedding facade (M5):** `senku-ffi` wraps the engine with its own tokio
+  runtime and live-update callbacks; uniffi bindings for Swift, Python and
+  Kotlin in `bindings/`
+- **Obsidian plugin (M5.2):** desktop runs the engine as a NAPI module, the
+  phone a pure-TS yjs engine over the bridge; QR pairing, boot reconcile,
+  structural-conflicts view (section below)
 
-Not yet (later milestones, see spec §11): libp2p relay for different networks
-without port forwarding (deferred — needs a public-IP relay host), wrappers
-(M5), Obsidian plugin (M5.2), BLE (M6).
+Not yet (later milestones, see spec §11): libp2p relay for peers in different
+networks without port forwarding (deferred from M4 — needs a public-IP relay
+host) and BLE transport (M6). Browser/WASM bindings from the M5 plan were
+deliberately dropped — see the embedding section.
 
 ## Build and test
 
@@ -124,7 +132,7 @@ On a real Wi-Fi LAN this is the whole setup — no addresses, no config. Devices
 must be paired first; unpaired peers get DENY.
 
 For LAN sync, run `serve` with `--addr 0.0.0.0:7001` and point `sync` at the
-machine's IP. Automatic discovery arrives in M2.
+machine's IP — the manual fallback for networks where multicast is filtered.
 
 ## Library API
 
@@ -206,6 +214,12 @@ dist/obsidian-senku-plugin-macos.zip   # unzip into
                                        # <vault>/.obsidian/plugins/, enable
 dist/senku-cli-macos.zip               # standalone CLI: folder sync, depot
 ```
+
+Windows/Linux: no prebuilt native binary yet — rebuild the plugin on the
+target OS. `npm run build:native` emits the platform file into `native/`
+(e.g. `senku-node.win32-x64-msvc.node`), and the generated loader picks the
+right one per platform; everything else in the plugin is plain TypeScript.
+On Windows this needs Rust with the MSVC target and VS Build Tools.
 
 Rebuilding from source:
 
