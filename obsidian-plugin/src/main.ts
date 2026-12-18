@@ -4,7 +4,7 @@
 // spec 10.4 stage B. Pairing via QR, a status bar indicator, and a
 // conflicts view for structural cases only.
 
-import { App, Modal, Notice, Platform, Plugin, PluginSettingTab, Setting, TFile, requestUrl } from "obsidian";
+import { App, Modal, Notice, Platform, Plugin, PluginSettingTab, Setting, TFile, TFolder, requestUrl } from "obsidian";
 import { VaultSync, isSynced, type EngineLike } from "./vault-sync";
 import { BridgeClient } from "./bridge";
 import { MobileEngine, type Journal, type VaultAdapter } from "./mobile-engine";
@@ -35,6 +35,10 @@ export default class SenkuPlugin extends Plugin {
   private mobile: MobileEngine | null = null;
   private mobileTimer: number | null = null;
   private mobileBootstrapped = false;
+  /// last text we ourselves wrote per path (mobile): the vault indexer
+  /// can deliver our own write-back as a 'modify' event well after the
+  /// applying window — such an echo must never become a local edit
+  private lastWritten = new Map<string, string>();
   /// why the desktop engine failed to start (shown by bridge info instead
   /// of a generic "not running" — the startup Notice fades in seconds)
   private engineError: string | null = null;
@@ -177,6 +181,7 @@ export default class SenkuPlugin extends Plugin {
         const existing = vault.getAbstractFileByPath(p);
         if (existing && existing instanceof TFile) {
           await vault.modify(existing, text);
+          this.lastWritten.set(p, text);
           return;
         }
         // mobile vault.create does not reliably create missing parent
@@ -192,8 +197,10 @@ export default class SenkuPlugin extends Plugin {
           }
         }
         await vault.create(p, text);
+        this.lastWritten.set(p, text);
       },
       deleteFile: async (p) => {
+        this.lastWritten.delete(p);
         const existing = vault.getAbstractFileByPath(p);
         if (existing && existing instanceof TFile) await vault.delete(existing);
       },
@@ -269,16 +276,22 @@ export default class SenkuPlugin extends Plugin {
   }
 
   private async onMobileEdit(file: TFile) {
-    if (!this.mobile || !isSynced(file.path)) return;
+    if (!this.mobile || !isSynced(file.path) || file instanceof TFolder) return;
+    // before the first successful sync+bootstrap the in-memory doc state
+    // is empty: startup/indexer events would push full-content inserts
+    // for pre-existing files and resurrect remotely deleted notes. The
+    // bootstrap's import loop reconciles disk state after the pull.
+    if (!this.mobileBootstrapped) return;
     const text = await this.app.vault.read(file);
-    // our own write-back echoes the engine's text verbatim; anything else
-    // inside the window is a genuine edit and must not be dropped
-    if (this.mobile.isApplying(file.path) && this.mobile.textOf(file.path) === text) return;
+    // our own write-back echoing back — even delivered late by the
+    // indexer, past the applying window — must never become a local edit
+    if (this.lastWritten.get(file.path) === text) return;
     await this.mobile.onLocalEdit(file.path, text);
   }
 
   private async onMobileDelete(file: TFile) {
     if (!this.mobile || !isSynced(file.path) || this.mobile.isApplying(file.path)) return;
+    if (!this.mobileBootstrapped) return; // same startup hazard as edits
     await this.mobile.onLocalDelete(file.path);
   }
 
@@ -293,7 +306,8 @@ export default class SenkuPlugin extends Plugin {
       if (r.applied || r.rejected) {
         this.statusBar?.setText(`senku: +${r.applied}${r.rejected ? ` !${r.rejected}` : ""}`);
       } else {
-        this.statusBar?.setText("senku: bridge");
+        // events are parked until the bootstrap completes — say so
+        this.statusBar?.setText(this.mobileBootstrapped ? "senku: bridge" : "senku: boot");
       }
     } catch (err) {
       this.statusBar?.setText("senku: offline");
@@ -480,6 +494,7 @@ export default class SenkuPlugin extends Plugin {
     if (this.mobile) {
       const m = this.mobile as any;
       const j = m.j;
+      lines.push(`mobileBootstrapped: ${this.mobileBootstrapped}`);
       lines.push(
         `mobile: seq=${j.seq} lamport=${j.lamport} pending=${j.pending.length} bridgeDevice=${(j.bridgeDevice ?? "?").slice(0, 8)}`,
       );

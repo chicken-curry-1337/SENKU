@@ -98,10 +98,12 @@ const vaultStub = (basePath) => ({
 function androidVault() {
   const files = new Map();
   const folders = new Set();
+  const handlers = {};
   const vault = {
     adapter: { read: async () => { throw new Error("no file"); }, write: async () => {} },
     read: async (f) => files.get(f.path) ?? "",
-    on: () => ({}),
+    on: (type, cb) => { (handlers[type] ??= []).push(cb); return {}; },
+    _emit: async (type, file) => { for (const cb of handlers[type] ?? []) await cb(file); await new Promise((r) => setTimeout(r, 30)); },
     getAbstractFileByPath: (p) => (files.has(p) || folders.has(p) ? { path: p } : null),
     createFolder: async (p) => {
       if (folders.has(p)) throw new Error("already exists");
@@ -121,6 +123,7 @@ function androidVault() {
   };
   return vault;
 }
+
 
 async function scenario(name, { appIsMobile, platformIsMobile, loadData = {} }) {
   platform.isMobile = platformIsMobile;
@@ -182,6 +185,23 @@ assert(phone.app.vault._files.get("folder/sub/deep note.md") === "hello", "neste
 await adapter.writeFile("folder/sub/deep note.md", "hello v2");
 assert(phone.app.vault._files.get("folder/sub/deep note.md") === "hello v2", "nested modify did not update the file");
 console.log("ADAPTER (android-like nested create) OK");
+
+// startup hazard: indexer events arriving before the first sync+bootstrap
+// (empty doc state) must NOT become ops — that is what resurrected
+// remotely deleted notes and duplicated text on real phones
+const av = phone.app.vault;
+const pending = () => phone.mobile["j"].pending.length;
+av._files.set("inbox/note.md", "content v1");
+await av._emit("modify", { path: "inbox/note.md" });
+assert(pending() === 0, "pre-bootstrap modify event queued an op (resurrection hazard)");
+phone.mobileBootstrapped = true; // simulate a completed bootstrap
+av._files.set("inbox/note.md", "content v2 — real edit");
+await av._emit("modify", { path: "inbox/note.md" });
+assert(pending() === 1, "post-bootstrap edit did not queue an op");
+await phone.mobile["vault"].writeFile("inbox/note.md", "content v3 — remote");
+await av._emit("modify", { path: "inbox/note.md" }); // our own write-back echoing back
+assert(pending() === 1, "echo of our own write queued an op (revert hazard)");
+console.log("EVENT GUARDS (pre-bootstrap + late echo) OK");
 
 for (const d of tmpDirs) rmSync(d, { recursive: true, force: true });
 console.log("SIMULATION PASSED");

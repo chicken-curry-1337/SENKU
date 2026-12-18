@@ -136,6 +136,7 @@ export class VaultSync {
             }
           }
         } else {
+          await this.ensureFolders(docId);
           await this.vault.create(docId, text);
         }
       },
@@ -143,6 +144,25 @@ export class VaultSync {
       () => this.engine.getText(docId),
     );
     this.seen.add(docId);
+  }
+
+  /// Obsidian's vault.create does not reliably create missing parent
+  /// folders (mobile never does, desktop versions vary) — build the chain
+  /// level by level before creating the file itself.
+  private async ensureFolders(path: string): Promise<void> {
+    const createFolder = (this.vault as any).createFolder as
+      | ((p: string) => Promise<unknown>)
+      | undefined;
+    if (!createFolder) return; // test fakes that mkdir inside create()
+    const parts = path.split("/");
+    parts.pop();
+    let cur = "";
+    for (const part of parts) {
+      cur = cur ? `${cur}/${part}` : part;
+      if (!(await this.vault.exists(cur))) {
+        await createFolder.call(this.vault, cur).catch(() => {});
+      }
+    }
   }
 
   private async withOwnWrite(
@@ -186,6 +206,7 @@ export class VaultSync {
         const text = this.engine.getText(doc);
         if (text !== null) {
           await this.withOwnWrite(doc, text, async () => {
+            await this.ensureFolders(doc);
             await this.vault.create(doc, text);
           });
         }
@@ -210,6 +231,7 @@ export class VaultSync {
       const text = this.engine.getText(doc);
       if (text === null) continue;
       await this.withOwnWrite(doc, text, async () => {
+        await this.ensureFolders(doc);
         await this.vault.create(doc, text);
       });
       this.seen.add(doc);

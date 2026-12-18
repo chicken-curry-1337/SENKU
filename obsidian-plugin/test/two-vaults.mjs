@@ -25,6 +25,7 @@ const until = async (cond, ms = 5000, step = 100) => {
 class FsVault {
   constructor(root) {
     this.root = root;
+    mkdirSync(root, { recursive: true });
   }
   full(path) {
     return `${this.root}/${path}`;
@@ -48,9 +49,15 @@ class FsVault {
   async read(file) {
     return readFileSync(this.full(file.path), "utf8");
   }
+  /// strict like Obsidian: refuses to create a file when the parent
+  /// folder is missing — VaultSync.ensureFolders must build the chain
   async create(path, text) {
-    mkdirSync(dirname(this.full(path)), { recursive: true });
+    const dir = dirname(this.full(path));
+    if (!existsSync(dir)) throw new Error(`Folder does not exist: ${dir} (strict vault)`);
     writeFileSync(this.full(path), text);
+  }
+  async createFolder(path) {
+    mkdirSync(this.full(path)); // one level, like Obsidian
   }
   async modify(file, text) {
     writeFileSync(this.full(file.path), text);
@@ -93,9 +100,12 @@ console.log(`A = ${a.deviceId.slice(0, 8)}…  B = ${b.deviceId.slice(0, 8)}…`
 a.addPeer(b.pairQr());
 b.addPeer(a.pairQr());
 
-// initial content on A
+// initial content on A (folders first — the vault is strict now)
+await vaultA.createFolder("notes");
+await vaultA.createFolder("scratch");
 await vaultA.create("notes/project.md", "# project\n- buy oat milk\n");
 await vaultA.create("scratch/todo.md", "- call mom\n");
+await vaultA.createFolder(".obsidian");
 await vaultA.create(".obsidian/workspace.json", '{"layout": "a-only"}');
 
 const { VaultSync } = await import("../src/vault-sync.ts");
@@ -163,6 +173,7 @@ console.log("PASS rename propagation");
 // different version of the same path. The disk version must become a local
 // op and win, not be silently clobbered by the remote text.
 const vaultD = new FsVault(`${tmp}/vault-d`);
+await vaultD.createFolder("notes");
 await vaultD.create("notes/legacy.md", "local draft\n");
 const d = NotesNode.open(`${tmp}/d.db`, "laptop-d", true);
 a.addPeer(d.pairQr());
@@ -178,7 +189,9 @@ console.log("PASS unpushed local file survived the remote update and propagated"
 // C enables senku on a vault that already has files: reconcile() imports
 // them into the fresh engine (and skips .obsidian), and they reach A.
 const vaultC = new FsVault(`${tmp}/vault-c`);
+await vaultC.createFolder("journal");
 await vaultC.create("journal/2026-12-17.md", "- shipped boot reconcile\n");
+await vaultC.createFolder(".obsidian");
 await vaultC.create(".obsidian/app.json", '{"should": "not sync"}');
 const c = NotesNode.open(`${tmp}/c.db`, "laptop-c", true);
 a.addPeer(c.pairQr());
